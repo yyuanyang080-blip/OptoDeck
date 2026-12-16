@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#F2F2F7">
+  <title>OptoDeck · 光电表征工作台</title>
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <!-- Ambient refraction background -->
+  <div class="wallpaper" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+
+  <div class="app" id="app">
+    <!-- Left Floating Liquid Glass Sidebar -->
+    <aside class="sidebar glass" id="sidebar" aria-label="主导航">
+      <a class="brand" href="#overview" aria-label="OptoDeck 首页">
+        <span class="brand-icon" aria-hidden="true">
+          <svg class="ic" viewBox="0 0 24 24">
+            <path d="M12 3.2l8.8 4.4-8.8 4.4-8.8-4.4z"/>
+            <path d="M3.2 12l8.8 4.4 8.8-4.4"/>
+            <path d="M3.2 16.4l8.8 4.4 8.8-4.4"/>
+          </svg>
+        </span>
+        <span>
+          <b>OptoDeck</b>
+          <small>光电表征工作台</small>
+        </span>
+      </a>
+
+      <div class="side-section">研究管理</div>
+      <nav class="side-nav" id="sideNav"></nav>
+
+      <div class="side-foot">
+        <div class="space-card">
+          <span class="ic-wrap" aria-hidden="true">
+            <svg class="ic sm" viewBox="0 0 24 24">
+              <rect x="5" y="10.5" width="14" height="10" rx="2.5"/>
+              <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>
+            </svg>
+          </span>
+          <div>
+            <b>私有研究空间</b>
+            <small id="spaceSub">本地存储 · 已就绪</small>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-col">
+      <header class="topbar" id="topbar">
+        <button class="gbtn glass icon side-toggle" id="sideToggle" type="button" aria-label="切换导航栏"></button>
+        <div class="crumb" id="crumb"></div>
+        <div class="compact-title" id="compactTitle"></div>
+        <div class="spacer"></div>
+
+        <div class="cluster glass" id="topCluster">
+          <div id="catControlWrap" style="display:contents"></div>
+          <span class="divider" id="catDivider"></span>
+          <label class="demo-switch" for="demoToggle" title="切换示例数据与我的数据">
+            <span class="lbl">示例数据</span>
+            <span class="switch sm">
+              <input type="checkbox" role="switch" id="demoToggle" checked aria-label="示例数据">
+              <span class="track"><span class="thumb"></span></span>
+            </span>
+          </label>
+          <span class="divider"></span>
+          <button class="gbtn icon" id="themeBtn" type="button" aria-label="切换外观主题" aria-haspopup="menu"></button>
+        </div>
+
+        <button class="gbtn tinted" id="addSampleTopBtn" type="button">
+          <svg class="ic sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          <span>添加样品</span>
+        </button>
+      </header>
+
+      <main class="view" id="view"></main>
+    </div>
+  </div>
+
+  <!-- Mobile Floating Liquid Glass Tab Bar -->
+  <nav class="tabbar" id="tabbar" aria-label="底部导航">
+    <div class="tabbar-inner glass" id="tabInner">
+      <span class="tab-blob" id="tabBlob"></span>
+    </div>
+    <button class="tab-more glass" id="tabMore" type="button" aria-label="更多页面与设置" aria-haspopup="menu"></button>
+  </nav>
+
+  <script src="js/media.js"></script>
+  <script src="js/parsers.js"></script>
+  <script src="js/data.js"></script>
+  <script src="js/charts.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/results.js"></script>
+  <script src="js/mapping.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

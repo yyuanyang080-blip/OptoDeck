@@ -1,0 +1,51 @@
+{
+  "name": "optodeck",
+  "version": "1.0.0",
+  "description": "OptoDeck — Open-Source Optoelectronic & Thin-Film Characterization Workbench (J-V, PL/EL Defect Mapping, XRD, GIWAXS, TRPL)",
+  "main": "electron/main.js",
+  "author": "OptoDeck Contributors",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win portable dir"
+  },
+  "build": {
+    "appId": "io.optodeck.workbench",
+    "productName": "OptoDeck",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "index.html",
+      "assets/**/*",
+      "css/**/*",
+      "js/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "OptoDeck-Portable-${version}.exe"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  }
+}
