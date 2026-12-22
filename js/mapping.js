@@ -1114,11 +1114,11 @@
     }
 
     rawComps.sort((a, b) => b.pixels - a.pixels);
-    const physW = Math.max(0.1, Number(cfg.physW) || 20);
-    const physH = Math.max(0.1, Number(cfg.physH) || 20);
-    const totalAreaMm2 = physW * physH;
-    const pxAreaMm2 = totalAreaMm2 / Math.max(1, totalPx);
-    const roiAreaMm2 = roiPx * pxAreaMm2;
+    const physW = Number(cfg.physW), physH = Number(cfg.physH);
+    const calibrated = physW >= 0.1 && physH >= 0.1 && Number.isFinite(physW * physH);
+    const totalAreaMm2 = calibrated ? physW * physH : null;
+    const pxAreaMm2 = calibrated ? totalAreaMm2 / Math.max(1, totalPx) : null;
+    const roiAreaMm2 = calibrated ? roiPx * pxAreaMm2 : null;
 
     let defectPx = 0;
     const defects = rawComps.map((c, idx) => {
@@ -1128,8 +1128,8 @@
       }
       defectPx += c.pixels;
       const areaRatioPct = (c.pixels / Math.max(1, roiPx)) * 100;
-      const areaMm2 = c.pixels * pxAreaMm2;
-      const eqDiamMm = Math.sqrt((4 * areaMm2) / Math.PI);
+      const areaMm2 = calibrated ? c.pixels * pxAreaMm2 : null;
+      const eqDiamMm = calibrated ? Math.sqrt((4 * areaMm2) / Math.PI) : null;
       return {
         id,
         pixels: c.pixels,
@@ -1175,7 +1175,7 @@
       roiPx,
       roiMin,
       roiMax,
-      roiAreaMm2,
+      calibrated, roiAreaMm2,
       totalPx,
       vLow,
       vHigh,
@@ -1483,29 +1483,39 @@
   }
 
   /* ---------- Report Metadata Persistence ---------- */
-  function loadReportMeta() {
-    const defaults = {
-      orgName: 'OptoDeck Optical Metrology Lab',
-      reportTitle: 'PL / EL 薄膜均匀性与缺陷检测报告',
-      sampleId: 'PA-01',
-      deviceName: 'PL / EL Defect Imaging System (532 nm)',
-      inspector: '',
-      physW: 20,
-      physH: 20,
-      note: '',
+  // A file owns its identity, dimensions and notes. Only reusable headings
+  // survive a reload. Leave the legacy record intact for older installations.
+  function loadReportMeta(mode) {
+    const meta = {
+      orgName: '', reportTitle: 'PL / EL 薄膜均匀性与缺陷检测报告',
+      sampleId: '', deviceName: '', inspector: '', physW: '', physH: '', note: '',
     };
     try {
-      const raw = localStorage.getItem(REPORT_LS);
-      return raw ? Object.assign(defaults, JSON.parse(raw)) : defaults;
-    } catch (_e) {
-      return defaults;
-    }
+      const raw = localStorage.getItem(REPORT_LS + '.' + mode) || localStorage.getItem(REPORT_LS);
+      const saved = JSON.parse(raw || '{}');
+      if (saved.orgName && saved.orgName !== 'OptoDeck Optical Metrology Lab') meta.orgName = saved.orgName;
+      if (saved.reportTitle) meta.reportTitle = saved.reportTitle;
+    } catch (_e) { /* use defaults */ }
+    return meta;
   }
 
-  function saveReportMeta(meta) {
+  function saveReportHeading() {
+    const { orgName, reportTitle } = state.meta;
     try {
-      localStorage.setItem(REPORT_LS, JSON.stringify(meta));
-    } catch (_e) { /* ignore */ }
+      localStorage.setItem(REPORT_LS + '.' + state.workMode, JSON.stringify({ orgName, reportTitle }));
+    } catch (_e) { /* private session */ }
+  }
+
+  function resetSampleMeta(matrix) {
+    Object.assign(state.meta, { sampleId: matrix.sampleId, physW: '', physH: '', note: '', deviceName: '' });
+  }
+
+  const gradeRules = '按顺序判定：A级要求缺陷占比 < 1% 且均匀性 ≥ 85，B 级要求占比 < 3% 且均匀性 ≥ 75，C 级要求占比 < 8%，其余为 NG。仅供参考。';
+
+  function areaCaption(ana) {
+    return ana.calibrated
+      ? `按输入尺寸 ${state.meta.physW}×${state.meta.physH} mm 换算`
+      : '请在报告设置中填写宽度和高度，未填写时仅统计像素和占比';
   }
 
   /* ---------- State ---------- */
@@ -1564,7 +1574,8 @@
     specPin: null,
     specAxesOpen: false,
 
-    meta: loadReportMeta(),
+    reports: { defect: loadReportMeta('defect'), spectral: loadReportMeta('spectral') },
+    get meta() { return this.reports[this.workMode]; },
     reportOpen: false,
   };
 
@@ -1621,6 +1632,7 @@
     if (state.workMode === 'spectral') {
       if (!state.spectralMatrix) {
         state.spectralMatrix = generateSyntheticSpectralDemo(state.specDemoPreset);
+        resetSampleMeta(state.spectralMatrix);
         if (state.spectralMatrix.isDiverging) {
           applyTaPublicationPreset(state.spectralMatrix, { pubWhite: false });
         }
@@ -1649,9 +1661,7 @@
 
     if (!state.defectMatrix) {
       state.defectMatrix = generateSyntheticDemo(state.demoPreset);
-      if (!state.meta.sampleId || /^CT-PL-Demo|PA-PL-Demo$/.test(state.meta.sampleId)) {
-        state.meta.sampleId = state.defectMatrix.sampleId;
-      }
+      resetSampleMeta(state.defectMatrix);
     }
     state.matrix = state.defectMatrix;
     state.analysis = analyzeMatrix(state.defectMatrix, {
@@ -2553,13 +2563,14 @@
     return out.toDataURL('image/png');
   }
 
-  function triggerDataUrlDownload(url, filename) {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => a.remove(), 500);
+  async function triggerDataUrlDownload(url, filename) {
+    try {
+      if (!url.startsWith('data:image/png;base64,')) throw new Error('PNG 编码失败，请缩小图像后重试');
+      const blob = await (await fetch(url)).blob();
+      return P.download(filename, blob);
+    } catch (err) {
+      P.ui.toast({ tone: 'error', title: '图像生成失败', message: err.message });
+    }
   }
 
   function exportCanvasPng(mode) {
@@ -2572,7 +2583,6 @@
     ]);
     const fname = `${sampleName}-${mode === 'overlay' ? 'defect-overlay' : 'pseudocolor'}.png`;
     triggerDataUrlDownload(url, fname);
-    P.ui.toast({ tone: 'success', title: `已导出 ${mode === 'overlay' ? '缺陷叠加' : '伪彩'} PNG`, message: fname });
   }
 
   function exportSpectralPng() {
@@ -2588,11 +2598,6 @@
       ], { width: 1560, height: 880, drawCrosshair: true });
     const fname = clean ? `${sampleName}-TA-publication.png` : `${sampleName}-2D-spectral-heatmap.png`;
     triggerDataUrlDownload(url, fname);
-    P.ui.toast({
-      tone: 'success',
-      title: clean ? '已导出纯净论文级 PNG' : '已导出 2D 光谱热图 PNG',
-      message: fname,
-    });
   }
 
   function exportDefectsCsv() {
@@ -2601,12 +2606,11 @@
     const sampleName = (state.meta.sampleId || mat.sampleId || 'OptoDeck').replace(/[^\w\u4e00-\u9fa5-]+/g, '_');
     const header = ['#', '中心 X (px)', '中心 Y (px)', '面积 (px)', '面积 (mm²)', '面积占比 (%)', '等效直径 (px)', '等效直径 (mm)', '均值强度', '边界框 [x0,y0,x1,y1]'];
     const rows = ana.defects.map((d) => [
-      d.id, d.cx.toFixed(1), d.cy.toFixed(1), d.pixels, d.areaMm2.toFixed(4),
-      d.areaRatioPct.toFixed(3), d.eqDiamPx.toFixed(1), d.eqDiamMm.toFixed(3),
+      d.id, d.cx.toFixed(1), d.cy.toFixed(1), d.pixels, d.areaMm2?.toFixed(4),
+      d.areaRatioPct.toFixed(3), d.eqDiamPx.toFixed(1), d.eqDiamMm?.toFixed(3),
       d.meanIntensity.toFixed(2), `[${d.bbox.join(', ')}]`,
     ]);
-    P.download(`${sampleName}-defects.csv`, P.csv([header, ...rows]), 'text/csv;charset=utf-8');
-    P.ui.toast({ tone: 'success', title: '已导出缺陷清单 CSV', message: `共 ${ana.defects.length} 处缺陷` });
+    P.downloadCsv(`${sampleName}-defects.csv`, [header, ...rows]);
   }
 
   function exportSpectralSlicesCsv() {
@@ -2634,8 +2638,7 @@
         rp ? rp.xVal : '', rp ? rp.yVal : '', rp ? rp.zVal : '',
       ]);
     }
-    P.download(`${sampleName}-spectral-slices.csv`, P.csv([header, ...rows]), 'text/csv;charset=utf-8');
-    P.ui.toast({ tone: 'success', title: '已导出切片与峰位轨迹 CSV', message: `${sa.vertSlice.length} / ${sa.horizSlice.length} 数据点` });
+    P.downloadCsv(`${sampleName}-spectral-slices.csv`, [header, ...rows]);
   }
 
   function describeRoiLabel(ana) {
@@ -2647,8 +2650,9 @@
   function buildDiagnosticText(ana) {
     const g = ana.grade;
     if (g.code === 'A') {
-      return `薄膜发光/电致成像整体均匀性优异（Uniformity ${ana.uniformity.toFixed(1)}/100，强度变异系数 CV ${ana.cvPct.toFixed(1)}%），有效 ROI（${ana.roiWidth}×${ana.roiHeight} px）内仅检出 ${ana.defectCount} 处微小缺陷，累计缺陷面积占比 ${ana.defectPct.toFixed(2)}%，符合高质量器件制备工艺窗口。`;
+      return `薄膜发光/电致成像整体均匀性优异（Uniformity ${ana.uniformity.toFixed(1)}/100，强度变异系数 CV ${ana.cvPct.toFixed(1)}%），有效 ROI（${ana.roiWidth}×${ana.roiHeight} px）内仅检出 ${ana.defectCount} 处微小缺陷，累计缺陷面积占比 ${ana.defectPct.toFixed(2)}%。`;
     }
+    if (g.code === 'B' && !ana.defectCount) return `均匀性 ${ana.uniformity.toFixed(1)}/100，当前阈值下未检出缺陷。`;
     if (g.code === 'B') {
       return `薄膜总体均匀性良好（Uniformity ${ana.uniformity.toFixed(1)}/100，CV ${ana.cvPct.toFixed(1)}%），共检出 ${ana.defectCount} 处局部异常区域（占比 ${ana.defectPct.toFixed(2)}%），建议关注最大单个缺陷区（#${ana.defects[0] ? ana.defects[0].id : 1}，占 ${ana.maxDefectPct.toFixed(2)}%）对应的局部成膜或清洗洁净度。`;
     }
@@ -2724,29 +2728,30 @@
 <body>
   <header class="hdr">
     <div>
-      <div class="hdr-org">${esc(meta.orgName || 'OptoDeck Optical Metrology Lab')}</div>
+      <div class="hdr-org">${esc(meta.orgName || 'OptoDeck')}</div>
       <h1>${esc(meta.reportTitle || 'PL / EL 薄膜均匀性与缺陷检测报告')}</h1>
       <div class="hdr-sub">源文件：${esc(mat.sourceName)} · 生成时间：${esc(nowStr)}</div>
     </div>
-    <div class="grade-pill">${esc(ana.grade.grade)}</div>
+    <div class="grade-pill">软件参考评级 · ${esc(ana.grade.grade)}</div>
   </header>
 
+  <p>${esc(gradeRules)}</p>
   <section class="meta-grid">
     <div class="meta-item"><small>样品编号</small><b>${esc(meta.sampleId || mat.sampleId)}</b></div>
     <div class="meta-item"><small>检测设备 / 光源</small><b>${esc(meta.deviceName || '—')}</b></div>
-    <div class="meta-item"><small>样品尺寸 / 分辨率</small><b>${esc(meta.physW)}×${esc(meta.physH)} mm (${mat.width}×${mat.height} px)</b></div>
+    <div class="meta-item"><small>样品尺寸 / 分辨率</small><b>${ana.calibrated ? esc(meta.physW + '×' + meta.physH) + ' mm' : '未标定'} (${mat.width}×${mat.height} px)</b></div>
     <div class="meta-item"><small>检测口径与阈值</small><b>${esc(threshDesc)}</b></div>
-    <div class="meta-item"><small>有效统计 ROI</small><b>${esc(describeRoiLabel(ana))} · ${ana.roiAreaMm2.toFixed(1)} mm²</b></div>
+    <div class="meta-item"><small>有效统计 ROI</small><b>${esc(describeRoiLabel(ana))} · ${ana.calibrated ? ana.roiAreaMm2.toFixed(1) + ' mm²' : ana.roiPx + ' px'}</b></div>
     <div class="meta-item"><small>分位数 P5 / P50 / P95</small><b>${ana.p5.toFixed(1)} / ${ana.p50.toFixed(1)} / ${ana.p95.toFixed(1)}</b></div>
     <div class="meta-item"><small>检测人员</small><b>${esc(meta.inspector || '—')}</b></div>
     <div class="meta-item"><small>备注说明</small><b>${esc(meta.note || '—')}</b></div>
   </section>
 
   <section class="kpi-grid">
-    <div class="kpi"><small>缺陷面积占比</small><strong>${ana.defectPct.toFixed(2)}%</strong><span>${ana.defectPx.toLocaleString()} px · ${(ana.defectPx * ana.pxAreaMm2).toFixed(2)} mm²</span></div>
+    <div class="kpi"><small>缺陷面积占比</small><strong>${ana.defectPct.toFixed(2)}%</strong><span>${ana.defectPx.toLocaleString()} px${ana.calibrated ? ' · ' + (ana.defectPx * ana.pxAreaMm2).toFixed(2) + ' mm²' : ''}</span></div>
     <div class="kpi"><small>发光均匀性评分</small><strong>${ana.uniformity.toFixed(1)} / 100</strong><span>强度 CV = ${ana.cvPct.toFixed(1)}%</span></div>
     <div class="kpi"><small>检出缺陷数量</small><strong>${ana.defectCount} 处</strong><span>过滤阈值 ≥ ${state.minPixels} px</span></div>
-    <div class="kpi"><small>最大单缺陷面积</small><strong>${ana.maxDefectPct.toFixed(2)}%</strong><span>${ana.maxDefectMm2.toFixed(2)} mm²</span></div>
+    <div class="kpi"><small>最大单缺陷面积</small><strong>${ana.maxDefectPct.toFixed(2)}%</strong><span>${ana.calibrated ? ana.maxDefectMm2.toFixed(2) + ' mm²' : '尺寸未标定'}</span></div>
   </section>
 
   <section class="triad">
@@ -2779,9 +2784,9 @@
           <td><b>#${d.id}</b></td>
           <td>(${d.cx.toFixed(1)}, ${d.cy.toFixed(1)})</td>
           <td class="r">${d.pixels}</td>
-          <td class="r">${d.areaMm2.toFixed(3)}</td>
+          <td class="r">${d.areaMm2?.toFixed(3) ?? '—'}</td>
           <td class="r">${d.areaRatioPct.toFixed(3)}%</td>
-          <td class="r">${d.eqDiamMm.toFixed(3)}</td>
+          <td class="r">${d.eqDiamMm?.toFixed(3) ?? '—'}</td>
           <td class="r">${d.meanIntensity.toFixed(1)}</td>
         </tr>
       `).join('') : '<tr><td colspan="7" style="text-align:center;color:#64748B;padding:12px;">有效 ROI 区域内未检出超过最小面积阈值的缺陷</td></tr>'}
@@ -2855,7 +2860,7 @@
 <body>
   <header class="hdr">
     <div>
-      <div class="hdr-org">${esc(meta.orgName || 'OptoDeck Optical Metrology Lab')}</div>
+      <div class="hdr-org">${esc(meta.orgName || 'OptoDeck')}</div>
       <h1>2D 光谱热图与切片动力学分析报告</h1>
       <div class="hdr-sub">源文件：${esc(mat.sourceName)} · 样品：${esc(meta.sampleId || mat.sampleId)} · 生成时间：${esc(nowStr)}</div>
     </div>
@@ -2899,17 +2904,7 @@
     const defaultFileName = isSpec ? `${sampleName}-Spectral-Report.pdf` : `${sampleName}-Defect-Report.pdf`;
 
     if (window.optodeckDesktop && typeof window.optodeckDesktop.exportPdf === 'function') {
-      try {
-        const res = await window.optodeckDesktop.exportPdf({ html, defaultFileName });
-        if (res && res.ok) {
-          P.ui.toast({ tone: 'success', title: '已导出 PDF 分析报告', message: res.filePath || defaultFileName });
-        } else if (!res || !res.canceled) {
-          P.ui.toast({ tone: 'error', title: 'PDF 导出失败', message: '请重试或检查保存路径权限' });
-        }
-      } catch (err) {
-        P.ui.toast({ tone: 'error', title: 'PDF 导出异常', message: String(err && err.message || err) });
-      }
-      return;
+      return P.ui.saveDesktop(defaultFileName, () => window.optodeckDesktop.exportPdf({ html, defaultFileName }));
     }
 
     const win = window.open('', '_blank', 'width=960,height=1100');
@@ -3050,8 +3045,7 @@
           state.specShowRidge = true;
           state.specShowGrid = true;
         }
-        state.meta.sampleId = state.spectralMatrix.sampleId;
-        saveReportMeta(state.meta);
+        resetSampleMeta(state.spectralMatrix);
         render(document.getElementById('view'));
         P.ui.toast({
           tone: 'success',
@@ -3082,8 +3076,7 @@
         state.customRoi = null;
       }
 
-      state.meta.sampleId = state.defectMatrix.sampleId;
-      saveReportMeta(state.meta);
+      resetSampleMeta(state.defectMatrix);
       render(document.getElementById('view'));
       P.ui.toast({
         tone: 'success',
@@ -3122,8 +3115,12 @@
             <b>拖入或点击上传 PL / EL 原图或 2D 强度矩阵</b>
             <small>支持 PNG / JPG / BMP / 8·16·32-bit TIFF / CSV·TXT 矩阵 · 当前：${esc(mat.sourceName)} (${mat.width}×${mat.height} px · ${esc(mat.sourceKind)})</small>
           </div>
-          <span class="map-grade-badge ${gradeCls}" id="mapGradeTop">${esc(ana.grade.grade)}</span>
+          <span class="map-grade-badge ${gradeCls}" id="mapGradeTop">参考 · ${esc(ana.grade.grade)}</span>
         </div>
+        <details class="muted" style="margin-top:10px;font-size:13px">
+          <summary style="cursor:pointer">软件参考评级依据</summary>
+          <p>${esc(gradeRules)}</p>
+        </details>
       </section>
 
       <section class="grid-4 mt" id="mapKpiGrid" aria-label="缺陷计量指标">
@@ -3131,7 +3128,7 @@
           <div class="k-glow" style="background:var(--red)"></div>
           <div class="k-top"><span class="k-icon" style="background:linear-gradient(145deg,#FF6961,#FF3B30)">${icon('mapping', 'sm')}</span><span>缺陷面积占比</span></div>
           <div class="k-val" id="mkDefectPct">${ana.defectPct.toFixed(2)}<small>%</small></div>
-          <div class="k-foot" id="mkDefectPx">${ana.defectPx.toLocaleString()} px · ${(ana.defectPx * ana.pxAreaMm2).toFixed(2)} mm²</div>
+          <div class="k-foot" id="mkDefectPx">${ana.defectPx.toLocaleString()} px${ana.calibrated ? ' · ' + (ana.defectPx * ana.pxAreaMm2).toFixed(2) + ' mm²' : ''}</div>
         </article>
         <article class="card kpi">
           <div class="k-glow" style="background:var(--green)"></div>
@@ -3149,7 +3146,7 @@
           <div class="k-glow" style="background:var(--indigo)"></div>
           <div class="k-top"><span class="k-icon" style="background:linear-gradient(145deg,#7A77FF,#5856D6)">${icon('zoomIn', 'sm')}</span><span>最大单缺陷面积</span></div>
           <div class="k-val" id="mkMaxArea">${ana.maxDefectPct.toFixed(2)}<small>%</small></div>
-          <div class="k-foot" id="mkMaxMm">${ana.maxDefectMm2.toFixed(2)} mm² (按 ${state.meta.physW}×${state.meta.physH} mm)</div>
+          <div class="k-foot" id="mkMaxMm">${ana.calibrated ? ana.maxDefectMm2.toFixed(2) + ' mm² · ' + areaCaption(ana) : '尺寸未标定'}</div>
         </article>
       </section>
 
@@ -3233,8 +3230,8 @@
                 <div class="field"><label>样品编号</label><input class="input" id="rmSample" value="${esc(state.meta.sampleId)}"></div>
                 <div class="field"><label>设备 / 光源型号</label><input class="input" id="rmDevice" value="${esc(state.meta.deviceName)}"></div>
                 <div class="map-dim-pair">
-                  <div class="field"><label>样品宽度 (mm)</label><input class="input" id="rmW" type="number" min="0.1" step="0.5" value="${esc(state.meta.physW)}"></div>
-                  <div class="field"><label>样品高度 (mm)</label><input class="input" id="rmH" type="number" min="0.1" step="0.5" value="${esc(state.meta.physH)}"></div>
+                  <div class="field"><label>样品宽度 (mm)</label><input class="input" id="rmW" type="number" min="0.1" step="any" placeholder="未标定" value="${esc(state.meta.physW)}"></div>
+                  <div class="field"><label>样品高度 (mm)</label><input class="input" id="rmH" type="number" min="0.1" step="any" placeholder="未标定" value="${esc(state.meta.physH)}"></div>
                 </div>
                 <div class="field"><label>检测人员 / 备注</label><input class="input" id="rmNote" value="${esc(state.meta.note)}" placeholder="可选：检测员或工艺备注"></div>
               </div>
@@ -3290,7 +3287,7 @@
         <div class="card-head">
           <div>
             <h3>检出缺陷统计表（按面积降序 Top 10）</h3>
-            <p id="mapTblSub">共检出 ${ana.defectCount} 处缺陷，已按实际尺寸换算为物理面积 (${state.meta.physW}×${state.meta.physH} mm)</p>
+            <p id="mapTblSub">共检出 ${ana.defectCount} 处缺陷，${areaCaption(ana)}</p>
           </div>
           <div class="tools">
             <button class="gbtn plain sm" type="button" data-map-exp="csv">${icon('download', 'sm')}<span>导出缺陷 CSV</span></button>
@@ -3587,25 +3584,25 @@
     const topGrade = $('#mapGradeTop', root);
     if (topGrade) {
       topGrade.className = `map-grade-badge ${ana.grade.tone}`;
-      topGrade.textContent = ana.grade.grade;
+      topGrade.textContent = '参考 · ' + ana.grade.grade;
     }
     const setHtml = (id, html) => { const el = $(id, root); if (el) el.innerHTML = html; };
     const setText = (id, txt) => { const el = $(id, root); if (el) el.textContent = txt; };
 
     setHtml('#mkDefectPct', `${ana.defectPct.toFixed(2)}<small>%</small>`);
-    setText('#mkDefectPx', `${ana.defectPx.toLocaleString()} px · ${(ana.defectPx * ana.pxAreaMm2).toFixed(2)} mm²`);
+    setText('#mkDefectPx', `${ana.defectPx.toLocaleString()} px${ana.calibrated ? ' · ' + (ana.defectPx * ana.pxAreaMm2).toFixed(2) + ' mm²' : ''}`);
     setHtml('#mkUnif', `${ana.uniformity.toFixed(1)}<small>/100</small>`);
     setText('#mkCv', `强度 CV ${ana.cvPct.toFixed(1)}% · P50 ${ana.p50.toFixed(1)}`);
     setHtml('#mkCount', `${ana.defectCount}<small>处</small>`);
     setText('#mkMinPx', `已过滤 < ${state.minPixels} px 噪点`);
     setHtml('#mkMaxArea', `${ana.maxDefectPct.toFixed(2)}<small>%</small>`);
-    setText('#mkMaxMm', `${ana.maxDefectMm2.toFixed(2)} mm² (按 ${state.meta.physW}×${state.meta.physH} mm)`);
+    setText('#mkMaxMm', `${ana.calibrated ? ana.maxDefectMm2.toFixed(2) + ' mm² · ' + areaCaption(ana) : '尺寸未标定'}`);
     setText('#lblPanelRange', `P${state.pMin}–P${state.pMax}`);
     setText('#lblPanelCmap', state.colormap);
     setText('#lblPanelDefect', `${ana.defectCount} 处 · ${ana.defectPct.toFixed(2)}%`);
     setText('#mapRoiBadge', formatRoiBadgeText(mat, ana));
     setText('#mapDiagText', buildDiagnosticText(ana));
-    setText('#mapTblSub', `共检出 ${ana.defectCount} 处缺陷，已按实际尺寸换算为物理面积 (${state.meta.physW}×${state.meta.physH} mm)`);
+    setText('#mapTblSub', `共检出 ${ana.defectCount} 处缺陷，${areaCaption(ana)}`);
 
     const histBox = $('#mapHistBox', root);
     if (histBox) histBox.innerHTML = buildHistogramSVG(mat, ana);
@@ -3631,9 +3628,9 @@
               <td class="id">#${d.id}</td>
               <td class="num">(${d.cx.toFixed(1)}, ${d.cy.toFixed(1)})</td>
               <td class="r num">${d.pixels}</td>
-              <td class="r num">${d.areaMm2.toFixed(3)}</td>
+              <td class="r num">${d.areaMm2?.toFixed(3) ?? '—'}</td>
               <td class="r num"><b>${d.areaRatioPct.toFixed(3)}%</b></td>
-              <td class="r num">${d.eqDiamMm.toFixed(3)}</td>
+              <td class="r num">${d.eqDiamMm?.toFixed(3) ?? '—'}</td>
               <td class="r num">${d.meanIntensity.toFixed(1)}</td>
             </tr>`).join('')}
           </tbody>
@@ -4038,8 +4035,7 @@
         state.roiMode = 'margin';
         state.customRoi = null;
         state.lastAutoTrim = null;
-        state.meta.sampleId = state.defectMatrix.sampleId;
-        saveReportMeta(state.meta);
+        resetSampleMeta(state.defectMatrix);
         render(root);
       });
     });
@@ -4067,8 +4063,7 @@
           state.specShowRidge = true;
           state.specShowGrid = true;
         }
-        state.meta.sampleId = state.spectralMatrix.sampleId;
-        saveReportMeta(state.meta);
+        resetSampleMeta(state.spectralMatrix);
         render(root);
       });
     });
@@ -4469,7 +4464,7 @@
         if (!el) return;
         el.addEventListener('input', () => {
           state.meta[key] = el.value;
-          saveReportMeta(state.meta);
+          if (key === 'orgName' || key === 'reportTitle') saveReportHeading();
         });
       };
       bindMetaSpec('#rmOrg', 'orgName');
@@ -4621,8 +4616,8 @@
       const el = $(id, root);
       if (!el) return;
       el.addEventListener('input', () => {
-        state.meta[key] = isNum ? Math.max(0.1, Number(el.value) || 20) : el.value;
-        saveReportMeta(state.meta);
+        state.meta[key] = isNum ? (el.validity.valid ? el.value : '') : el.value;
+        if (key === 'orgName' || key === 'reportTitle') saveReportHeading();
         if (isNum) updateAnalysisAndDraw(root);
       });
     };

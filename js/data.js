@@ -108,8 +108,12 @@
     t80: { label: '实测 T80', unit: 'h', method: 'stab', dec: 0, group: '稳定性' },
   };
 
+  // Optional desktop-only mappings live outside the repository and app package.
+  const legacyFields = window.optodeckDesktop?.localOptions?.fields || [];
+
   function samplePrepParams(sample) {
     const out = [];
+    const seen = new Set();
     if (sample && Array.isArray(sample.params)) {
       sample.params.forEach((p) => {
         if (!p || !p.name) return;
@@ -119,7 +123,14 @@
         const unit = p.unit ? String(p.unit).trim() : '';
         const num = rawVal !== '' && isFinite(Number(rawVal)) ? Number(rawVal) : null;
         out.push({ name, value: rawVal, unit, numValue: num });
+        seen.add(name);
       });
+    }
+    for (const { key, name, unit } of legacyFields) {
+      const value = sample?.[key];
+      if (value == null || value === '' || seen.has(name)) continue;
+      out.push({ name, value: String(value), unit, numValue: Number.isFinite(+value) ? +value : null });
+      seen.add(name);
     }
     return out;
   }
@@ -338,6 +349,8 @@
       const found = samplePrepParams(sample).find((p) => p.name === name);
       return found ? found.numValue : null;
     }
+    const legacy = legacyFields.find(field => field.key === key);
+    if (legacy) return samplePrepParams(sample).find(p => p.name === legacy.name)?.numValue ?? null;
     const m = sample.m || {};
     if (key === 'pce' && m.pce == null && m.voc != null && m.jsc != null && m.ff != null) return m.voc * m.jsc * m.ff / 100;
     const v = m[key];
@@ -473,21 +486,129 @@
   }
 
   /* ---------- local store ---------- */
-  const LS_KEY = 'optodeck.user.v1';
+  const LS_KEY = P.storagePrefix + '.user.v1';
+  const collections = ['batches', 'samples', 'categories', 'literature', 'archive'];
+  let baseline = null, unreadable = false, writing = false, backingUp = false;
+  const failSave = (title, message) => {
+    P.ui?.toast({ tone: 'error', title, message, duration: 8500 });
+    return false;
+  };
+
+  function assetKeys(record) {
+    const keys = new Set();
+    JSON.stringify(record, (field, value) => {
+      if ((field === 'storageKey' || field === 'previewKey') && typeof value === 'string' && value) keys.add(value);
+      return value;
+    });
+    return keys;
+  }
+
+  function currentVersion() {
+    if (backingUp) return failSave('备份或恢复中', '完成后再保存编辑。');
+    if (unreadable) return failSave('原记录无法读取，已停止写入', '请先备份并检查本地存储。');
+    if (localStorage.getItem(LS_KEY) !== baseline) {
+      return failSave('其他页面已修改记录，未保存', '请先复制草稿，刷新页面后重试。');
+    }
+    return true;
+  }
+
   const store = {
-    user: { batches: [], samples: [], categories: [], literature: [], archive: [] },
-    load() {
-      try { const raw = localStorage.getItem(LS_KEY); if (raw) this.user = Object.assign(this.user, JSON.parse(raw)); } catch (e) { /* ignore */ }
+    get busy() { return writing || backingUp; },
+    lockForBackup() {
+      if (this.busy) return false;
+      backingUp = true;
+      return true;
     },
-    save() {
+    unlockBackup() { backingUp = false; },
+    get readOnly() { return unreadable; },
+    user: Object.fromEntries(collections.map(key => [key, []])),
+    load() {
       try {
-        localStorage.setItem(LS_KEY, JSON.stringify(this.user));
-        return true;
-      } catch (e) {
-        if (P.ui && P.ui.toast) {
-          P.ui.toast({ tone: 'error', title: '本地保存失败', message: '存储空间不足或数据写入受限，请检查' });
+        baseline = localStorage.getItem(LS_KEY);
+        if (baseline === null) return;
+        const saved = JSON.parse(baseline);
+        if (!saved || typeof saved !== 'object' || Array.isArray(saved) ||
+            collections.some(k => Object.hasOwn(saved, k) && !Array.isArray(saved[k]))) {
+          throw new Error('Invalid collection');
         }
-        return false;
+        this.user = { ...this.user, ...saved };
+      } catch {
+        unreadable = true;
+        window.addEventListener('DOMContentLoaded', () => currentVersion(), { once: true });
+      }
+    },
+    save(next = this.user) {
+      try {
+        if (!currentVersion()) return false;
+        const raw = JSON.stringify(next);
+        localStorage.setItem(LS_KEY, raw);
+        baseline = raw;
+        return true;
+      } catch {
+        return failSave('本地保存失败', '存储空间不足或写入受限。请保留草稿，检查后重试。');
+      }
+    },
+    // Copy only the records being changed. Existing editors keep their object
+    // references, and cannot see an unfinished or rejected mutation.
+    async change(prepare) {
+      if (this.busy) return failSave('上一项操作仍在进行', '请稍后重试。');
+      writing = true;
+      const staged = new Set();
+      const previews = new Set();
+      const media = {};
+      for (const method of ['saveImageFile', 'saveRawFile', 'saveCurvePoints']) {
+        media[method] = async (...args) => {
+          const saved = await P.media[method](...args);
+          if (saved.storageKey) staged.add(saved.storageKey);
+          if (saved.previewKey) staged.add(saved.previewKey);
+          return saved;
+        };
+      }
+      media.releasePreview = url => { if (url?.startsWith('blob:')) previews.add(url); };
+      const commit = async () => {
+        if (!currentVersion()) return false;
+        const next = { ...this.user };
+        for (const key of collections) next[key] = this.user[key].slice();
+        const copies = new Map();
+        const edit = record => {
+          if (copies.has(record)) return copies.get(record);
+          for (const key of collections) {
+            const index = next[key].indexOf(record);
+            if (index < 0) continue;
+            const copy = structuredClone(record);
+            copies.set(record, copy);
+            next[key][index] = copy;
+            return copy;
+          }
+          throw new Error('该记录已变化，请刷新后重试。');
+        };
+        if (await prepare(next, edit, media) === false) return false;
+        const old = assetKeys(this.user);
+        const keep = assetKeys(next);
+        if (!this.save(next)) return false;
+        // A durable reference must never be cleaned up by the rollback path.
+        for (const key of keep) staged.delete(key);
+        for (const [record, copy] of copies) {
+          for (const field of Object.keys(record)) if (!Object.hasOwn(copy, field)) delete record[field];
+          Object.assign(record, copy);
+          for (const key of collections) {
+            const index = next[key].indexOf(copy);
+            if (index !== -1) next[key][index] = record;
+          }
+        }
+        this.user = next;
+        for (const url of previews) URL.revokeObjectURL(url);
+        for (const key of old) if (!keep.has(key)) staged.add(key);
+        return true;
+      };
+      try {
+        // Serialize cooperating tabs, then compare against the snapshot again at write time.
+        return await (navigator.locks ? navigator.locks.request(LS_KEY, commit) : commit());
+      } catch (e) {
+        return failSave('本地保存失败', e.message || '请检查附件和可用空间后重试。');
+      } finally {
+        await Promise.allSettled([...staged].map(key => P.media.deleteAsset(key)));
+        writing = false;
       }
     },
   };
@@ -560,11 +681,23 @@
     });
   }
 
+  // Call only on a draft. Attachment lifetimes are managed by store.change.
+  function removeMethod(sample, method) {
+    if (!sample || !method) return;
+    for (const key of [...(method.keys || []), ...(method.tileKeys || [])]) {
+      if (sample.m) delete sample.m[key];
+    }
+    for (const key of ['curves', 'files', 'methodMeta']) {
+      if (sample[key]) delete sample[key][method.id];
+    }
+  }
+
   Object.assign(P, {
+    removeMethod,
     CONDS, COND_PALETTE, condKey, getConditions, condColor,
     METHOD_ORDER_UI, METHODS, methodById, METRICS,
     samplePrepParams, dynamicPrepMetrics, metricDef, metricCaliber, metricFull,
-    DEMO_BATCHES, DEMO_SAMPLES, DEMO_LIT, lossClass, VOC_CLASS_LABEL,
+    legacyFields, DEMO_BATCHES, DEMO_SAMPLES, DEMO_LIT, lossClass, VOC_CLASS_LABEL,
     stats, fmt, fmtSmart, metricValue, curve, hasRealCurve,
     store, db, literature, records, hash, rng,
   });

@@ -65,12 +65,14 @@
   const tip = {
     show(html, cx, cy) {
       if (!tipNode) { tipNode = document.createElement('div'); tipNode.className = 'chart-tip glass'; document.body.appendChild(tipNode); }
+      const host = document.querySelector('dialog.cond-zoom[open]') || document.body;
+      if (tipNode.parentNode !== host) host.appendChild(tipNode);
       tipNode.innerHTML = html;
       tipNode.classList.add('on');
       const w = tipNode.offsetWidth, h = tipNode.offsetHeight;
       let x = cx + 16, y = cy - h - 12;
       if (x + w > innerWidth - 10) x = cx - w - 16;
-      if (y < 10) y = cy + 18;
+      if (y < 10) y = Math.min(cy + 18, innerHeight - h - 10);
       tipNode.style.left = Math.max(10, x) + 'px';
       tipNode.style.top = y + 'px';
     },
@@ -126,17 +128,127 @@
     container.appendChild(d);
   }
 
-  /* ---------- 1. condition comparison (points + mean ± SD) ---------- */
+  /* ---------- 1. condition comparison (individual samples) ---------- */
+  // Use the SVG's actual font for both the live view and the detached export.
+  function wrapCondition(label, limit, measure) {
+    const lines = [];
+    let current = '';
+    const flush = () => {
+      if (current.trim()) lines.push(current.trim());
+      current = '';
+    };
+    // Keep concentrations and chemical formulae together at comma boundaries.
+    for (const token of label.split(/(?<=[,，、;；])|\s+/u)) {
+      if (!token) continue;
+      const part = token.trim();
+      if (!part) continue;
+      const candidate = current ? current + ' ' + part : part;
+      if (measure(candidate) <= limit) {
+        current = candidate;
+        continue;
+      }
+      flush();
+      if (measure(part) <= limit) current = part;
+      else {
+        for (const ch of Array.from(part)) {
+          if (current && measure(current + ch) > limit) flush();
+          current += ch;
+        }
+      }
+    }
+    flush();
+    return lines.length ? lines : ['—'];
+  }
+
+  function conditionLayout(container, svg, groups, opts, ticks) {
+    const probe = text(svg, 0, 0, '', 'tick', { visibility: 'hidden' });
+    const measure = value => {
+      probe.textContent = value;
+      return Math.ceil(probe.getComputedTextLength());
+    };
+    const left = Math.max(58, ...ticks.ticks.map(v => 36 + measure(fmtTick(v, ticks.dec))));
+    probe.setAttribute('class', 'axis-label');
+    const plotHeight = Math.max(opts.plotHeight || 232, measure(opts.yLabel || '') + 20);
+    probe.setAttribute('class', 'xcat');
+    const labels = groups.map(g => g.label || g.cond);
+    const count = groups.length;
+    const names = labels.map(label => wrapCondition(label, count <= 4 ? 172 : 118, measure));
+    const widths = names.map(lines => lines.map(line => measure(line) + 6));
+    probe.remove();
+
+    const grid = container.closest('.cond-pair');
+    let right = 16;
+    const horizontal = Math.max(...widths.flat()) + 10;
+    const available = grid ? (grid.clientWidth - 20) / 2 - 40 : container.clientWidth;
+    const fits = horizontal * count + left + right <= available;
+    const autoAngle = count <= 4 || fits ? 0 : count <= 8 ? 35 : 45;
+    const angle = opts.angle == null || opts.angle === 'auto' ? autoAngle : Number(opts.angle);
+    const sin = Math.sin(angle * Math.PI / 180), cos = Math.cos(angle * Math.PI / 180);
+    // Project each line separately, so empty corners in a multi-line label
+    // don't force an unnecessary scrollbar. Keep a 10 px gutter per group.
+    const projected = widths.map(lines => {
+      const spans = lines.map((w, row) => {
+        const offset = (row - (lines.length - 1) / 2) * 19;
+        const dx = (w * cos + 19 * sin) / 2;
+        const dy = (w * sin + 19 * cos) / 2;
+        return { left: offset * sin - dx, right: offset * sin + dx, top: offset * cos - dy, bottom: offset * cos + dy };
+      });
+      const x0 = Math.min(...spans.map(s => s.left)), x1 = Math.max(...spans.map(s => s.right));
+      const y0 = Math.min(...spans.map(s => s.top)), y1 = Math.max(...spans.map(s => s.bottom));
+      return { width: x1 - x0, height: y1 - y0, dx: -(x0+x1)/2, dy: -y0 };
+    });
+    const pitch = Math.ceil(Math.max(64, ...projected.map(b => b.width + 10)));
+    const bottom = 43 + Math.ceil(Math.max(...projected.map(b => b.height)));
+    const minimum = left + right + pitch * count;
+    if (grid) grid.classList.toggle('cond-wide', minimum > available);
+    const viewport = container.clientWidth;
+    let width = Math.max(minimum, viewport);
+    if (minimum > viewport && viewport > left + right + pitch) {
+      // Fit whole groups in the initial viewport, leaving all remaining
+      // groups accessible by horizontal scrolling and full-width export.
+      const slots = Math.floor((viewport - left - right) / pitch);
+      const step = (viewport - left - right) / slots;
+      width = Math.ceil(left + step * count + right);
+      right = width - left - step * count;
+    }
+    const height = 18 + plotHeight + bottom;
+    svg.setAttribute('width', width);
+    svg.setAttribute('height', height);
+    svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+    svg.style.width = width + 'px';
+    container.dataset.axisAngle = String(angle);
+    container.classList.add('cond-scroll');
+    container.tabIndex = width > container.clientWidth ? 0 : -1;
+    const hint = container.closest('.cond-card')?.querySelector('[data-scroll-hint]');
+    if (hint) hint.hidden = width <= container.clientWidth;
+    return { svg, W: width, H: height, m: { t: 18, r: right, b: bottom, l: left },
+      iw: width - left - right, ih: plotHeight, names, angle, projected };
+  }
+
+  function drawConditionLabel(f, group, i, cx, opts) {
+    const x = cx + f.projected[i].dx;
+    const y = f.m.t + f.ih + 12 + f.projected[i].dy;
+    const label = el('g', { class: 'condition-label', transform: 'translate(' + x + ' ' + y + ') rotate(' + -f.angle + ')' }, f.svg);
+    const lines = f.names[i];
+    lines.forEach((line, row) => {
+      text(label, 0, (row - (lines.length - 1) / 2) * 19 + 4, line, 'xcat', { 'text-anchor': 'middle' });
+    });
+    text(f.svg, cx, f.H - 11, 'n = ' + group.n, 'xcat-sub', { 'text-anchor': 'middle' });
+    hover(label, () => '<div class="tt">' + esc(group.cond) + '</div><div class="tsub">' +
+      esc(opts.metricLabel) + ' · n = ' + group.n + '</div>');
+  }
+
   function renderCond(container, o) {
     const groups = (o.groups || []).filter((g) => g.points.length);
     if (!groups.length) return empty(container, o);
-    const f = frame(container, o, { t: 18, r: 14, b: 50, l: 58 });
-    const all = [];
-    groups.forEach((g) => { g.points.forEach((p) => all.push(p.v)); if (g.sd != null) { all.push(g.mean - g.sd, g.mean + g.sd); } });
+    const { svg } = frame(container, o, { t: 18, r: 16, b: 50, l: 58 });
+    container.classList.add('no-anim');
+    const all = groups.flatMap(g => g.points.map(p => p.v));
     if (o.ref != null) all.push(o.ref);
     let mn = Math.min(...all), mx = Math.max(...all);
     const pad = (mx - mn) * 0.12 || Math.abs(mx) * 0.05 || 1;
     const yt = niceTicks(mn - pad, mx + pad, 5);
+    const f = conditionLayout(container, svg, groups, o, yt);
     const ys = linear(yt.lo, yt.hi, f.H - f.m.b, f.m.t);
     yAxis(f, ys, yt, o);
     if (o.ref != null && o.ref >= yt.lo && o.ref <= yt.hi) refLineY(f, ys, o.ref, `${o.ref} ${o.unit || ''}`);
@@ -145,25 +257,14 @@
       const cx = f.m.l + bw * (i + 0.5);
       const colStyle = g.color ? `--c:${g.color}` : null;
       const gEl = el('g', { class: condCls(g.cond), style: colStyle }, f.svg);
-      text(f.svg, cx, f.H - f.m.b + 19, g.cond, 'xcat', { 'text-anchor': 'middle' });
-      text(f.svg, cx, f.H - f.m.b + 34, `n = ${g.n}`, 'xcat-sub', { 'text-anchor': 'middle' });
-      const px = cx - Math.min(bw * 0.15, 34);
-      const spread = Math.min(bw * 0.2, 30);
+      drawConditionLabel(f, g, i, cx, o);
+      // Centre each group on its label, separating coincident samples horizontally.
+      const spacing = Math.min(14, bw * 0.6 / Math.max(1, g.n - 1));
       g.points.forEach((p, j) => {
-        const jit = ((P.hash(p.id) % 1000) / 1000 - 0.5) * spread;
-        const c = el('circle', { cx: px + jit, cy: ys(p.v), r: 5, class: 'pt', style: `--d:${(i * 0.1 + j * 0.05).toFixed(2)}s` }, gEl);
-        hover(c, () => `<div class="tt">${esc(p.id)}</div><div class="tr ${condCls(g.cond)}" ${colStyle ? `style="${colStyle}"` : ''}><i></i>${esc(o.metricLabel || '')}<b>${P.fmt(p.v, o.dec)} ${esc(o.unit || '')}</b></div>${p.sub ? `<div class="tsub">${esc(p.sub)}</div>` : ''}`);
+        const x = cx + (j - (g.n - 1) / 2) * spacing;
+        const c = el('circle', { cx: x, cy: ys(p.v), r: 5, class: 'pt' }, gEl);
+        hover(c, () => `<div class="tt">${esc(p.id)}</div><div class="tsub">${esc(g.cond)}</div><div class="tr ${condCls(g.cond)}" ${colStyle ? `style="${colStyle}"` : ''}><i></i>${esc(o.metricLabel || '')}<b>${P.fmt(p.v, o.dec)} ${esc(o.unit || '')}</b></div>${p.sub ? `<div class="tsub">${esc(p.sub)}</div>` : ''}`);
       });
-      const mxp = cx + Math.min(bw * 0.17, 38);
-      const d = (i * 0.1 + 0.25).toFixed(2);
-      if (g.sd != null) {
-        const y1 = ys(g.mean - g.sd), y2 = ys(g.mean + g.sd);
-        el('line', { x1: mxp, x2: mxp, y1, y2, class: 'err', style: `--d:${d}s` }, gEl);
-        el('line', { x1: mxp - 7, x2: mxp + 7, y1, y2: y1, class: 'err', style: `--d:${d}s` }, gEl);
-        el('line', { x1: mxp - 7, x2: mxp + 7, y1: y2, y2, class: 'err', style: `--d:${d}s` }, gEl);
-      }
-      const sq = el('rect', { x: mxp - 6, y: ys(g.mean) - 6, width: 12, height: 12, rx: 3.5, class: 'mean', style: `--d:${d}s` }, gEl);
-      hover(sq, () => `<div class="tt">${esc(g.cond)} 均值</div><div class="tr ${condCls(g.cond)}" ${colStyle ? `style="${colStyle}"` : ''}><i></i>${esc(o.metricLabel || '')}<b>${P.fmt(g.mean, o.dec)}${g.sd != null ? ' ± ' + P.fmt(g.sd, o.dec) : ''} ${esc(o.unit || '')}</b></div><div class="tsub">n = ${g.n}${g.n === 1 ? ' · 仅显示单值' : ''}</div>`);
     });
   }
 
@@ -432,51 +533,73 @@
 
   /* ---------- export (always light-themed, publication friendly) ---------- */
   const PROPS = ['fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-linecap', 'stroke-linejoin', 'opacity', 'fill-opacity', 'font-size', 'font-weight', 'font-family', 'font-variant-numeric'];
-  function exportChart(container, name, kind) {
-    if (!container || !container._chart) return false;
+  function chartSvg(container) {
+    return container?.querySelector(':scope > svg[role="img"][width][height]');
+  }
+
+  function serializeChart(container) {
     const html = document.documentElement;
     const prevTheme = html.getAttribute('data-theme');
     const temp = document.createElement('div');
     temp.className = 'chart no-anim';
     temp.style.cssText = `position:fixed;left:-20000px;top:0;width:${Math.max(560, container.clientWidth)}px;`;
     document.body.appendChild(temp);
-    html.setAttribute('data-theme', 'light');
-    RENDERERS[container._chart.type](temp, container._chart.opts);
-    const svg = temp.querySelector('svg');
-    if (!svg) { html.setAttribute('data-theme', prevTheme); temp.remove(); return false; }
-    const clone = svg.cloneNode(true);
-    const a = [svg, ...svg.querySelectorAll('*')], b = [clone, ...clone.querySelectorAll('*')];
-    a.forEach((n, i) => {
-      const cs = getComputedStyle(n);
-      const st = PROPS.map((p) => `${p}:${cs.getPropertyValue(p)}`).join(';');
-      b[i].setAttribute('style', st + (n.classList && n.classList.contains('draw') ? ';stroke-dasharray:none' : ''));
-      b[i].removeAttribute('class');
-      b[i].removeAttribute('pathLength');
-    });
-    html.setAttribute('data-theme', prevTheme);
-    temp.remove();
-    const W = +clone.getAttribute('width'), H = +clone.getAttribute('height');
-    const bg = document.createElementNS(NS, 'rect');
-    bg.setAttribute('width', W); bg.setAttribute('height', H); bg.setAttribute('fill', '#ffffff');
-    clone.insertBefore(bg, clone.firstChild);
-    clone.setAttribute('xmlns', NS);
-    const src = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
-    if (kind === 'svg') { P.download(`${name}.svg`, new Blob([src], { type: 'image/svg+xml;charset=utf-8' })); return true; }
-    const img = new Image();
-    const url = URL.createObjectURL(new Blob([src], { type: 'image/svg+xml;charset=utf-8' }));
-    img.onload = () => {
-      const scale = 3;
-      const cv = document.createElement('canvas');
-      cv.width = W * scale; cv.height = H * scale;
-      const ctx = cv.getContext('2d');
-      ctx.scale(scale, scale);
-      ctx.drawImage(img, 0, 0, W, H);
-      URL.revokeObjectURL(url);
-      cv.toBlob((blob) => P.download(`${name}.png`, blob), 'image/png');
-    };
-    img.src = url;
-    return true;
+    try {
+      html.setAttribute('data-theme', 'light');
+      const { type, opts } = container._chart;
+      const angle = container.dataset.axisAngle;
+      RENDERERS[type](temp, type === 'cond' && angle ? { ...opts, angle } : opts);
+      const svg = chartSvg(temp);
+      if (!svg) return null;
+      const clone = svg.cloneNode(true);
+      const a = [svg, ...svg.querySelectorAll('*')], b = [clone, ...clone.querySelectorAll('*')];
+      a.forEach((n, i) => {
+        const cs = getComputedStyle(n);
+        const st = PROPS.map((p) => `${p}:${cs.getPropertyValue(p)}`).join(';');
+        b[i].setAttribute('style', st + (n.classList && n.classList.contains('draw') ? ';stroke-dasharray:none' : ''));
+        b[i].removeAttribute('class');
+        b[i].removeAttribute('pathLength');
+      });
+      const W = Number(clone.getAttribute('width')), H = Number(clone.getAttribute('height'));
+      if (!(W > 0 && H > 0)) return null;
+      const bg = document.createElementNS(NS, 'rect');
+      bg.setAttribute('width', W); bg.setAttribute('height', H); bg.setAttribute('fill', '#ffffff');
+      clone.insertBefore(bg, clone.firstChild);
+      const src = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
+      return { blob: new Blob([src], { type: 'image/svg+xml;charset=utf-8' }), W, H };
+    } finally {
+      if (prevTheme == null) html.removeAttribute('data-theme');
+      else html.setAttribute('data-theme', prevTheme);
+      temp.remove();
+    }
   }
 
-  P.charts = { render, rerenderAll, export: exportChart, tip, niceTicks, downsample };
+  async function exportChart(container, name, kind) {
+    if (!container?._chart || !chartSvg(container)) return P.ui.noExport();
+    try {
+      const chart = serializeChart(container);
+      if (!chart) return P.ui.noExport();
+      const { blob, W, H } = chart;
+      if (kind === 'svg') return P.download(name + '.svg', blob);
+      const img = new Image();
+      const url = URL.createObjectURL(blob);
+      try {
+        img.src = url;
+        await img.decode();
+        const cv = document.createElement('canvas');
+        cv.width = W * 3;
+        cv.height = H * 3;
+        cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+        const png = await new Promise(resolve => cv.toBlob(resolve, 'image/png'));
+        if (!png?.size) throw new Error('PNG 编码失败，请重试或改用 SVG');
+        return P.download(name + '.png', png);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (error) {
+      P.ui.toast({ tone: 'error', title: '图表生成失败', message: error.message });
+    }
+  }
+
+  P.charts = { chartSvg, render, rerenderAll, export: exportChart, tip, niceTicks, downsample };
 })(window.OptoDeck = window.OptoDeck || {});

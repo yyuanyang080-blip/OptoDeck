@@ -266,7 +266,7 @@
     let saving = false;
     const prevFocus = document.activeElement;
     function close() {
-      if (closed) return;
+      if (closed || cfg.canClose?.() === false) return;
       closed = true;
       sh.classList.add('closing'); bd.classList.add('closing');
       sheetCount--;
@@ -301,7 +301,7 @@
     const handle = [$('.sheet-grabber', sh), $('.sheet-head', sh)];
     let startY = null, dy = 0, t0 = 0;
     handle.forEach((h) => h.addEventListener('pointerdown', (e) => {
-      if (!isMobile() || e.target.closest('button')) return;
+      if (cfg.canClose?.() === false || !isMobile() || e.target.closest('button')) return;
       startY = e.clientY; dy = 0; t0 = performance.now();
       sh.style.animation = 'none'; sh.style.transition = 'none';
       h.setPointerCapture(e.pointerId);
@@ -365,7 +365,7 @@
   }
 
   /* ---------- Dynamic-Island toast ---------- */
-  let island = null, tA = 0, tB = 0;
+  let island = null, tA = 0, tB = 0, pendingFill = 0;
   function toast(cfg) {
     if (!island) {
       island = document.createElement('div');
@@ -375,17 +375,32 @@
       document.body.appendChild(island);
       island.addEventListener('click', () => { clearTimeout(tA); clearTimeout(tB); island.classList.remove('expanded'); setTimeout(() => island.classList.remove('show'), 350); });
     }
+    const host = document.querySelector('dialog.cond-zoom[open]') || document.body;
+    if (island.parentNode !== host) host.appendChild(island);
     const tone = cfg.tone || 'info';
     const ic = cfg.icon || (tone === 'error' ? 'xmark' : tone === 'success' ? 'check' : 'info');
     clearTimeout(tA); clearTimeout(tB);
+    clearTimeout(pendingFill);
     const wasOpen = island.classList.contains('expanded');
     const fill = () => {
       island.className = 'island show ' + tone;
       island.innerHTML = `<span class="is-icon">${icon(ic)}</span><span class="is-text"><b>${esc(cfg.title)}</b>${cfg.message ? `<span>${esc(cfg.message)}</span>` : ''}</span>`;
+      if (cfg.action) {
+        const button = document.createElement('button');
+        button.className = 'is-action';
+        button.type = 'button';
+        button.textContent = cfg.action.label;
+        button.onclick = (event) => {
+          event.stopPropagation();
+          island.classList.remove('expanded', 'show');
+          cfg.action.run();
+        };
+        island.appendChild(button);
+      }
       island.offsetWidth;
       requestAnimationFrame(() => island.classList.add('expanded'));
     };
-    if (wasOpen) { island.classList.remove('expanded'); setTimeout(fill, 260); } else fill();
+    if (wasOpen) { island.classList.remove('expanded'); pendingFill = setTimeout(fill, 260); } else fill();
     tA = setTimeout(() => island.classList.remove('expanded'), cfg.duration || 2800);
     tB = setTimeout(() => island.classList.remove('show'), (cfg.duration || 2800) + 450);
   }
@@ -406,14 +421,49 @@
   }
 
   /* ---------- files ---------- */
+  function noExport(message = '当前筛选没有可导出的数据，请调整筛选条件') {
+    toast({ tone: 'info', title: '暂无可导出内容', message });
+  }
+
+  async function saveDesktop(name, save) {
+    toast({ title: '正在保存', message: name });
+    try {
+      const result = await save();
+      if (result?.canceled) return toast({ title: '已取消保存', message: name });
+      if (!result?.ok) throw new Error(result?.reason || '未能保存文件，请检查目标文件夹');
+      toast({
+        tone: 'success', title: '文件已保存', message: result.name, duration: 6000,
+        action: { label: '打开文件夹', run: () => window.optodeckDesktop.revealExport(result.id) },
+      });
+    } catch (err) {
+      const reason = String(err.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+      toast({
+        tone: 'error', title: '保存失败', message: reason, duration: 9000,
+        action: { label: '重新保存', run: () => saveDesktop(name, save) },
+      });
+    }
+  }
+
   function download(name, data, type) {
+    if (data == null) return noExport('文件生成失败，请重新导出');
     const blob = data instanceof Blob ? data : new Blob([data], { type: type || 'text/plain;charset=utf-8' });
+    if (!blob.size) return noExport();
+    name = name.replace(/[<>:"/\\|?*]/g, '_');
+    const desktop = window.optodeckDesktop;
+    if (desktop?.saveExport && /\.(csv|svg|png|md)$/i.test(name)) {
+      return saveDesktop(name, async () => desktop.saveExport({ name, bytes: new Uint8Array(await blob.arrayBuffer()) }));
+    }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = name;
     document.body.appendChild(a);
     a.click();
+    toast({ title: '已请求浏览器下载', message: name });
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  }
+  function downloadCsv(name, rows) {
+    if (rows.length < 2) return noExport();
+    return P.download(name, csv(rows), 'text/csv;charset=utf-8');
   }
   function csv(rows) {
     return '\ufeff' + rows.map((r) => r.map((c) => { const s = c == null ? '' : String(c); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n');
@@ -515,6 +565,6 @@
     renderItem();
   }
 
-  P.esc = esc; P.$ = $; P.$$ = $$; P.icon = icon; P.ICONS = ICONS; P.download = download; P.csv = csv; P.isMobile = isMobile;
-  P.ui = { menu, closeMenu, pull, segmented, switchHTML, sheet, alert, toast, countUp, lightbox };
+  P.esc = esc; P.$ = $; P.$$ = $$; P.icon = icon; P.ICONS = ICONS; P.download = download; P.downloadCsv = downloadCsv; P.csv = csv; P.isMobile = isMobile;
+  P.ui = { noExport, saveDesktop, menu, closeMenu, pull, segmented, switchHTML, sheet, alert, toast, countUp, lightbox };
 })(window.OptoDeck = window.OptoDeck || {});

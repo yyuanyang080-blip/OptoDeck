@@ -16,11 +16,17 @@
 
   const CURVE_PALETTE = ['#5856D6', '#30B0C7', '#FF9500', '#FF2D55', '#34C759', '#AF52DE'];
   const VOC_CLS = { hi: 'v-hi', eq: 'v-eq', lo: 'v-lo' };
-  const THEME_LS = 'optodeck.theme';
-  const DEMO_LS = 'optodeck.demo';
+  const THEME_LS = P.storagePrefix + '.theme';
+  const DEMO_LS = P.storagePrefix + '.demo';
 
+  function readPreference(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  }
+  function saveTheme(value) {
+    try { localStorage.setItem(THEME_LS, value); } catch { /* keep this session's theme */ }
+  }
   function initialDemoState() {
-    const saved = localStorage.getItem(DEMO_LS);
+    const saved = readPreference(DEMO_LS);
     if (saved === '0') return false;
     if (saved === '1') return true;
     return (P.store.user.batches || []).length === 0;
@@ -31,7 +37,7 @@
     route: 'overview',
     demo: initialDemoState(),
     category: 'all',
-    theme: localStorage.getItem(THEME_LS) || 'auto',
+    theme: readPreference(THEME_LS) || 'auto',
     sideCollapsed: false,
     selectedBatch: null,
     selectedSample: null,
@@ -182,14 +188,15 @@
     const filtered = samples.filter((s) => !scan || (s.scan || '反向') === scan);
     const list = condList && condList.length ? condList : P.getConditions(filtered, state.demo);
     return list.map((cid) => {
-      const grp = filtered.filter((s) => (s.cond || '未分组') === cid);
+      const grp = filtered.filter((s) => (s.cond || '未分组') === cid &&
+        ['voc', 'jsc', 'ff', 'pce'].some((key) => Number.isFinite(P.metricValue(s, key))));
       if (!grp.length) return null;
       const voc = P.stats(grp.map((s) => P.metricValue(s, 'voc')));
       const jsc = P.stats(grp.map((s) => P.metricValue(s, 'jsc')));
       const ff = P.stats(grp.map((s) => P.metricValue(s, 'ff')));
       const pce = P.stats(grp.map((s) => P.metricValue(s, 'pce')));
       if (!voc.n && !jsc.n && !ff.n && !pce.n) return null;
-      return { cond: cid, n: grp.length, voc, jsc, ff, pce, color: P.condColor(cid, list) };
+      return { cond: cid, batches: [...new Set(grp.map((s) => s.batch))].join(' / '), n: grp.length, voc, jsc, ff, pce, color: P.condColor(cid, list) };
     }).filter(Boolean);
   }
 
@@ -208,8 +215,7 @@
         const b = batchesMap ? batchesMap(s.batch) : null;
         pts.push({ id: s.id, v, sub: `${s.batch}${b ? ' · ' + b.date : ''}` });
       });
-      const st = P.stats(pts.map((p) => p.v));
-      return { cond: cid, color: P.condColor(cid, allConds), points: pts, mean: st.mean, sd: st.sd, n: st.n };
+      return { cond: cid, color: P.condColor(cid, allConds), points: pts, n: pts.length };
     }).filter((g) => g.points.length);
 
     return {
@@ -352,8 +358,8 @@
     </table></div>`;
   }
 
-  function exportSummaryCSV(rows, filename) {
-    const header = ['实验条件', 'n', 'Voc 均值 (V)', 'Voc SD (V)', '最高 Voc (V)', 'Jsc 均值 (mA/cm²)', 'Jsc SD', 'FF 均值 (%)', 'FF SD', 'PCE 均值 (%)', 'PCE SD', '数据来源'];
+  function exportSummaryCSV(rows, scan) {
+    const header = ['实验条件', 'n', 'Voc 均值 (V)', 'Voc SD (V)', '最高 Voc (V)', 'Jsc 均值 (mA/cm²)', 'Jsc SD', 'FF 均值 (%)', 'FF SD', 'PCE 均值 (%)', 'PCE SD', '数据来源', '批次', '扫描方向', '测量口径', 'Voc n', 'Jsc n', 'FF n', 'PCE n'];
     const src = state.demo ? '合成示例' : '我的数据';
     const body = rows.map((r) => [
       r.cond, r.n,
@@ -361,20 +367,160 @@
       P.fmt(r.jsc.mean, 3), r.jsc.sd != null ? P.fmt(r.jsc.sd, 3) : '',
       P.fmt(r.ff.mean, 2), r.ff.sd != null ? P.fmt(r.ff.sd, 2) : '',
       P.fmt(r.pce.mean, 3), r.pce.sd != null ? P.fmt(r.pce.sd, 3) : '',
-      src,
+      src, r.batches, scan, P.metricCaliber('voc'), r.voc.n, r.jsc.n, r.ff.n, r.pce.n,
     ]);
-    P.download(filename, P.csv([header, ...body]), 'text/csv;charset=utf-8');
-    ui.toast({ tone: 'success', title: '已导出 CSV', message: filename });
+    P.downloadCsv('器件性能汇总.csv', [header, ...body]);
+  }
+
+  function bindSummaryExport(btn, rows, scan) {
+    btn.disabled = !rows.length;
+    if (btn.disabled) btn.title = '当前范围没有 J–V 数据';
+    btn.addEventListener('click', () => exportSummaryCSV(rows, scan));
+  }
+
+  // Display choices are session-only. Never rewrite sample IDs or grouping keys.
+  const axis = { mode: 'full', angle: 'auto', aliases: new Map() };
+
+  function compactCondition(name) {
+    const aliases = window.optodeckDesktop?.localOptions?.aliases || {};
+    const short = [];
+    for (const token of name.split(/[,，]/).map(s => s.trim())) {
+      const m = token.match(/^(\+?)(\d+(?:\.\d+)?)%\s*([\p{L}\p{N}()_-]+)$/u);
+      if (m) {
+        const label = Object.hasOwn(aliases, m[3]) ? aliases[m[3]] : m[3];
+        short.push(m[1] + label + m[2]);
+      } else if (/^[\p{L}\p{N}_-]{1,12}$/u.test(token)) short.push(token);
+      else return name;
+    }
+    return short.join('-');
+  }
+
+  function axisLabels(groups, mode, aliases) {
+    const labels = groups.map(g => {
+      if (mode === 'ids') return g.points.map(p => p.id).join(', ');
+      if (mode === 'short') return compactCondition(g.cond);
+      if (mode === 'custom') return aliases.get(g.cond) || g.cond;
+      return g.cond;
+    });
+    // A collision can also involve a literal full name. Revert the entire set
+    // rather than silently giving two different conditions the same label.
+    if (new Set(labels).size !== labels.length) return null;
+    return labels;
+  }
+
+  function conditionCard(id, count, zoom = false) {
+    return '<article class="card cond-card">' +
+      '<div class="card-head"><div><h3>实验条件对比</h3><p>' + count + ' 个样品 · 每个圆点代表一个样品</p></div>' +
+      '<div class="tools">' +
+      (zoom ? '' : '<button class="gbtn plain sm" type="button" data-zoom>放大</button>') +
+      ['svg','png'].map(kind => '<button class="gbtn plain sm" type="button" data-exp="' + kind +
+        '" data-target="#' + id + '" data-suffix="-条件对比">' + kind.toUpperCase() + '</button>').join('') +
+      (zoom ? '<button class="gbtn tinted sm" type="button" data-close>关闭</button>' : '') +
+      '</div></div>' +
+      '<div class="cond-toolbar"><label>横轴<select data-label-mode aria-label="横轴显示方式">' +
+        '<option value="full">完整条件</option><option value="ids">样品编号</option>' +
+        '<option value="short">自动简写</option><option value="custom">自定义简称</option></select></label>' +
+        '<button class="gbtn plain sm" type="button" data-edit-labels hidden>编辑简称</button>' +
+        '<label>角度<select data-label-angle aria-label="横轴标签角度"><option value="auto">自动</option>' +
+        [0,30,35,45,60,90].map(a => '<option value="' + a + '">' + a + '°</option>').join('') +
+        '</select></label><span data-scroll-hint hidden>左右滚动查看全部</span></div>' +
+      '<p class="cond-notice" hidden></p><div class="chart" id="' + id + '" aria-label="实验条件对比图"></div></article>';
+  }
+
+  function editConditionNames(groups, onApply) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'cond-editor';
+    dialog.setAttribute('aria-label', '编辑横轴简称');
+    dialog.innerHTML = '<form><h3>编辑横轴简称</h3><p>仅用于本次打开期间的图表和图片导出，留空显示完整条件。</p>' +
+      '<div class="cond-fields">' + groups.map(g => '<label><span>' + esc(g.cond) +
+        '</span><input class="input" placeholder="完整条件" value="' + esc(axis.aliases.get(g.cond) || '') + '"></label>').join('') +
+      '</div><p role="alert"></p><footer><button type="button" class="gbtn plain" data-cancel>取消</button>' +
+      '<button class="gbtn tinted" type="submit">应用简称</button></footer></form>';
+    document.body.appendChild(dialog);
+    $('[data-cancel]', dialog).onclick = () => dialog.close();
+    dialog.onclose = () => { dialog.remove(); onApply(); };
+    $('form', dialog).onsubmit = (e) => {
+      e.preventDefault();
+      const draft = new Map(axis.aliases);
+      $$('input', dialog).forEach((input, i) => draft.set(groups[i].cond, input.value.trim()));
+      if (!axisLabels(groups, 'custom', draft)) {
+        $('[role=alert]', dialog).textContent = '显示名称有重复，请为不同条件填写不同的简称。';
+        return;
+      }
+      axis.aliases = draft;
+      axis.mode = 'custom';
+      dialog.close();
+    };
+    dialog.showModal();
+  }
+
+  function mountConditions(target, opts, baseName, syncParent = null) {
+    const zoom = Boolean(syncParent);
+    const card = target.closest('.cond-card');
+    const mode = $('[data-label-mode]', card);
+    const rotation = $('[data-label-angle]', card);
+    const edit = $('[data-edit-labels]', card);
+    const notice = $('.cond-notice', card);
+    const groups = opts.groups;
+    const redraw = () => {
+      const names = axisLabels(groups, axis.mode, axis.aliases);
+      mode.value = axis.mode;
+      rotation.value = axis.angle;
+      edit.hidden = axis.mode !== 'custom';
+      notice.textContent = !names ? '显示名称重复，当前使用完整条件。' :
+        axis.mode === 'ids' ? '同一条件的样品编号合并显示，统计分组保持不变。' :
+        axis.mode === 'short' ? '按百分比和名称生成简称，数字保留原百分数。' : '';
+      notice.hidden = !notice.textContent || !groups.length;
+      charts.render(target, 'cond', {
+        ...opts, angle: axis.angle, plotHeight: zoom ? Math.max(300, Math.round(innerHeight * 0.46)) : 232,
+        groups: groups.map((g, i) => ({ ...g, label: names ? names[i] : g.cond })),
+      });
+    };
+    const refresh = () => {
+      redraw();
+      if (syncParent) syncParent();
+    };
+    mode.onchange = () => {
+      if (mode.value === 'custom') return editConditionNames(groups, refresh);
+      axis.mode = mode.value;
+      refresh();
+    };
+    rotation.onchange = () => { axis.angle = rotation.value; refresh(); };
+    edit.onclick = () => editConditionNames(groups, refresh);
+    $('.cond-toolbar', card).hidden = !groups.length;
+    redraw();
+    if (zoom) return;
+    const expand = $('[data-zoom]', card);
+    expand.disabled = !groups.length;
+    expand.onclick = () => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'cond-zoom';
+      dialog.setAttribute('aria-label', '放大实验条件对比');
+      dialog.innerHTML = conditionCard('zoomChartCond', groups.reduce((total,g) => total + g.n, 0), true);
+      document.body.appendChild(dialog);
+      const close = () => {
+        dialog.close();
+        charts.tip.hide();
+        const island = $('.island', dialog);
+        if (island) document.body.appendChild(island);
+        dialog.remove();
+      };
+      $('[data-close]', dialog).onclick = close;
+      dialog.oncancel = event => { event.preventDefault(); close(); };
+      dialog.showModal();
+      mountConditions($('#zoomChartCond', dialog), opts, baseName, redraw);
+      bindChartExports(dialog, baseName);
+    };
   }
 
   function bindChartExports(container, baseName) {
     $$('[data-exp]', container).forEach((btn) => {
+      btn.disabled = !charts.chartSvg($(btn.dataset.target, container));
+      if (btn.disabled) btn.title = '请先选择有数据的范围';
       btn.addEventListener('click', () => {
         const target = $(btn.dataset.target, container);
         const kind = btn.dataset.exp;
-        const ok = charts.export(target, baseName + (btn.dataset.suffix || ''), kind);
-        if (ok) ui.toast({ tone: 'success', title: `已导出 ${kind.toUpperCase()}`, message: `${baseName + (btn.dataset.suffix || '')}.${kind}` });
-        else ui.toast({ tone: 'error', title: '暂无图表可导出', message: '请先确保图表中有数据' });
+        charts.export(target, baseName + (btn.dataset.suffix || ''), kind);
       });
     });
   }
@@ -424,6 +570,8 @@
         { value: 'literature', label: '文献基准', icon: 'literature', selected: state.route === 'literature', action: () => go('literature') },
         { value: 'archive', label: '待匹配数据', icon: 'archive', selected: state.route === 'archive', action: () => go('archive') },
         { value: 'export', label: '数据导出', icon: 'export', selected: state.route === 'export', action: () => go('export') },
+        P.maintenance.menu,
+        ...P.maintenance.desktopMenus,
         { sep: true },
         { title: '实验分类' },
         ...categoryOptions().map((o) => ({
@@ -433,9 +581,9 @@
         { value: '_newcat', label: '新建分类', icon: 'plus', tint: true, action: openAddCategoryAlert },
         { sep: true },
         { title: '外观主题' },
-        { value: 'auto', label: '跟随系统', icon: 'auto', selected: state.theme === 'auto', action: () => { state.theme = 'auto'; localStorage.setItem(THEME_LS, 'auto'); applyTheme(true); } },
-        { value: 'light', label: '浅色模式', icon: 'sun', selected: state.theme === 'light', action: () => { state.theme = 'light'; localStorage.setItem(THEME_LS, 'light'); applyTheme(true); } },
-        { value: 'dark', label: '深色模式', icon: 'moon', selected: state.theme === 'dark', action: () => { state.theme = 'dark'; localStorage.setItem(THEME_LS, 'dark'); applyTheme(true); } },
+        { value: 'auto', label: '跟随系统', icon: 'auto', selected: state.theme === 'auto', action: () => { state.theme = 'auto'; saveTheme('auto'); applyTheme(true); } },
+        { value: 'light', label: '浅色模式', icon: 'sun', selected: state.theme === 'light', action: () => { state.theme = 'light'; saveTheme('light'); applyTheme(true); } },
+        { value: 'dark', label: '深色模式', icon: 'moon', selected: state.theme === 'dark', action: () => { state.theme = 'dark'; saveTheme('dark'); applyTheme(true); } },
       ], { align: 'end', matchWidth: false });
     });
   }
@@ -487,7 +635,7 @@
     const meta = routeMeta(state.route);
     $('#crumb').innerHTML = `<span>OptoDeck</span>${icon('chevR', 'xs')}<span>${esc(meta.label)}</span>`;
     $('#compactTitle').textContent = meta.label;
-    $('#spaceSub').textContent = state.demo
+    $('#spaceSub').textContent = P.store.readOnly ? '读取失败 · 已禁止写入' : state.demo
       ? '示例预览 · 本地同步'
       : (window.optodeckDesktop && window.optodeckDesktop.isDesktop ? '桌面端 · 本地持久存储' : '本地存储 · 已就绪');
     $('#demoToggle').checked = state.demo;
@@ -570,7 +718,7 @@
         matchWidth: false,
         onSelect: (v) => {
           state.theme = v;
-          localStorage.setItem(THEME_LS, v);
+          saveTheme(v);
           applyTheme(true);
         },
       });
@@ -701,7 +849,7 @@
     $('[data-action="go-compare"]', root).addEventListener('click', () => go('compare'));
     const td = $('[data-action="toggle-demo"]', root);
     if (td) td.addEventListener('click', () => { $('#demoToggle').click(); });
-    $('[data-action="export-ov-csv"]', root).addEventListener('click', () => exportSummaryCSV(summaryRows, '器件性能汇总.csv'));
+    bindSummaryExport($('[data-action="export-ov-csv"]', root), summaryRows, '反向');
   }
 
   /* ---------- Delete Helpers (Batches, Samples, Measurements) ---------- */
@@ -725,13 +873,10 @@
       actions: [{ label: '取消' }, { label: '删除批次', primary: true, destructive: true }],
     });
     if (res.index !== 1) return false;
-    if (P.media) {
-      if (samplesInBatch.length) await Promise.allSettled(samplesInBatch.map((s) => P.media.deleteSampleAssets(s)));
-      if (P.media.deleteBatchAssets) await P.media.deleteBatchAssets(batch);
-    }
-    P.store.user.samples = P.store.user.samples.filter((s) => s.batch !== batch.id);
-    P.store.user.batches = P.store.user.batches.filter((b) => b.id !== batch.id);
-    P.store.save();
+    if (!await P.store.change(user => {
+      user.samples = user.samples.filter(s => s.batch !== batch.id);
+      user.batches = user.batches.filter(b => b !== batch);
+    })) return false;
     if (state.selectedBatch === batch.id) {
       state.selectedBatch = null;
       state.selectedSample = null;
@@ -748,12 +893,14 @@
     );
   }
 
-  function moveBatchCategory(batch, newCatVal) {
+  async function moveBatchCategory(batch, newCatVal) {
     if (!batch) return;
     if (batch.demo || state.demo) { demoReadonlyToast('批次'); return; }
     const cat = (!newCatVal || newCatVal === '__none__') ? null : newCatVal;
-    batch.category = cat;
-    P.store.save();
+    if (!await P.store.change((user, edit) => {
+      if (cat && !user.categories.includes(cat)) user.categories.push(cat);
+      edit(batch).category = cat;
+    })) return;
     if (state.category !== 'all') {
       state.category = cat || 'none';
     }
@@ -775,10 +922,7 @@
       actions: [{ label: '取消' }, { label: '创建并移入', primary: true }],
     });
     if (res.index === 1 && res.input) {
-      if (!P.store.user.categories.includes(res.input)) {
-        P.store.user.categories.push(res.input);
-      }
-      moveBatchCategory(batch, res.input);
+      await moveBatchCategory(batch, res.input);
     }
   }
 
@@ -791,9 +935,9 @@
       actions: [{ label: '取消' }, { label: '删除样品', primary: true, destructive: true }],
     });
     if (res.index !== 1) return false;
-    if (P.media) await P.media.deleteSampleAssets(sample);
-    P.store.user.samples = P.store.user.samples.filter((s) => !(s.id === sample.id && s.batch === sample.batch));
-    P.store.save();
+    if (!await P.store.change(user => {
+      user.samples = user.samples.filter(s => s !== sample);
+    })) return false;
     if (state.selectedSample === sample.id) state.selectedSample = null;
     renderRoute();
     ui.toast({ tone: 'info', title: `已删除样品 ${sample.id}` });
@@ -812,30 +956,9 @@
     });
     if (res.index !== 1) return false;
 
-    if (sample.m) {
-      Array.from(new Set([...(meth.keys || []), ...(meth.tileKeys || [])])).forEach((k) => {
-        delete sample.m[k];
-      });
-    }
-    if (sample.curves && sample.curves[methId]) {
-      if (P.media && sample.curves[methId].storageKey) {
-        await P.media.deleteAsset(sample.curves[methId].storageKey);
-      }
-      delete sample.curves[methId];
-    }
-    if (sample.files && Array.isArray(sample.files[methId])) {
-      if (P.media) {
-        await Promise.allSettled(sample.files[methId].map((f) => Promise.all([
-          f && f.storageKey && P.media.deleteAsset(f.storageKey),
-          f && f.previewKey && P.media.deleteAsset(f.previewKey),
-        ])));
-      }
-      delete sample.files[methId];
-    }
-    if (sample.methodMeta) delete sample.methodMeta[methId];
+    if (!await P.store.change((user, edit) => P.removeMethod(edit(sample), meth))) return false;
     if (state.sampleMethodFilter === methId) state.sampleMethodFilter = 'all';
 
-    P.store.save();
     renderRoute();
     ui.toast({ tone: 'info', title: `已删除 ${meth.name} 数据`, message: `样品 ${sample.id}` });
     return true;
@@ -1361,17 +1484,9 @@
             actions: [{ label: '取消' }, { label: '删除', primary: true, destructive: true }],
           });
           if (res.index === 1) {
-            if (item && P.media) {
-              if (item.curveMeta && item.curveMeta.storageKey) await P.media.deleteAsset(item.curveMeta.storageKey);
-              if (Array.isArray(item.files)) {
-                await Promise.allSettled(item.files.map((f) => Promise.all([
-                  f.storageKey && P.media.deleteAsset(f.storageKey),
-                  f.previewKey && P.media.deleteAsset(f.previewKey),
-                ])));
-              }
-            }
-            P.store.user.archive = P.store.user.archive.filter((x) => x.id !== b.dataset.delArch);
-            P.store.save();
+            if (!item || !await P.store.change(user => {
+              user.archive = user.archive.filter(x => x !== item);
+            })) return;
             renderArchive(root);
             updateChrome();
           }
@@ -1417,34 +1532,40 @@
     renderCompareBody($('#cmpBody', root), d);
   }
 
+  function comparisonScope(d) {
+    const batches = state.compareBatch === 'all' ? d.batches : d.batches.filter((b) => b.id === state.compareBatch);
+    const batchIds = new Set(batches.map((b) => b.id));
+    const scopedSamples = d.samples.filter((s) => batchIds.has(s.batch));
+    const allConds = P.getConditions(scopedSamples, state.demo);
+    const activeConds = activeCondsFor(scopedSamples, state.compareHiddenConds);
+
+    if (!state.compareMetricUserPicked) {
+      state.compareMetric = pickDefaultMetric(scopedSamples, 'auto');
+    } else if (!P.metricDef(state.compareMetric, scopedSamples)) {
+      state.compareMetric = pickDefaultMetric(scopedSamples, 'auto');
+    }
+
+    const m = P.metricDef(state.compareMetric, scopedSamples) || P.METRICS.voc;
+    const isJv = m.method === 'jv';
+    const samples = scopedSamples.filter((s) => activeConds.includes(s.cond || '未分组'));
+    const validSamples = samples.filter((s) => (!isJv || (s.scan || '反向') === state.compareScan) && Number.isFinite(P.metricValue(s, state.compareMetric)));
+
+    const dynPrep = P.dynamicPrepMetrics(scopedSamples);
+    const axisOpts = [{ value: 'batch', label: '批次' }];
+    dynPrep.forEach((dm) => {
+      axisOpts.push({ value: dm.key, label: dm.unit ? `${dm.label} (${dm.unit})` : dm.label });
+    });
+    if (!axisOpts.some((o) => o.value === state.compareXAxis)) {
+      state.compareXAxis = 'batch';
+    }
+
+    const sumRows = computeCondSummary(samples, state.compareScan, activeConds);
+    return { batches, scopedSamples, allConds, activeConds, m, isJv, samples, validSamples, axisOpts, sumRows };
+  }
+
   function renderCompareBody(container, d) {
     if (state.compareTab === 'metrics') {
-      const batches = state.compareBatch === 'all' ? d.batches : d.batches.filter((b) => b.id === state.compareBatch);
-      const batchIds = new Set(batches.map((b) => b.id));
-      const scopedSamples = d.samples.filter((s) => batchIds.has(s.batch));
-      const allConds = P.getConditions(scopedSamples, state.demo);
-      const activeConds = activeCondsFor(scopedSamples, state.compareHiddenConds);
-
-      if (!state.compareMetricUserPicked) {
-        state.compareMetric = pickDefaultMetric(scopedSamples, 'auto');
-      } else if (!P.metricDef(state.compareMetric, scopedSamples)) {
-        state.compareMetric = pickDefaultMetric(scopedSamples, 'auto');
-      }
-
-      const m = P.metricDef(state.compareMetric, scopedSamples) || P.METRICS.voc;
-      const isJv = m.method === 'jv';
-      const samples = scopedSamples.filter((s) => activeConds.includes(s.cond || '未分组'));
-      const validSamples = samples.filter((s) => (!isJv || (s.scan || '反向') === state.compareScan) && P.metricValue(s, state.compareMetric) != null);
-
-      const dynPrep = P.dynamicPrepMetrics(scopedSamples);
-      const axisOpts = [{ value: 'batch', label: '批次' }];
-      dynPrep.forEach((dm) => {
-        axisOpts.push({ value: dm.key, label: dm.unit ? `${dm.label} (${dm.unit})` : dm.label });
-      });
-      if (!axisOpts.some((o) => o.value === state.compareXAxis)) {
-        state.compareXAxis = 'batch';
-      }
-
+      const { batches, scopedSamples, allConds, activeConds, m, isJv, samples, validSamples, axisOpts, sumRows } = comparisonScope(d);
       const isParamAxis = state.compareXAxis !== 'batch';
       const xAxisDef = isParamAxis ? P.metricDef(state.compareXAxis, scopedSamples) : null;
       const rightTitle = isParamAxis
@@ -1476,20 +1597,8 @@
           <span class="count"><b>${validSamples.length}</b> 个样品参与统计</span>
         </div>
 
-        <section class="grid-2">
-          <article class="card">
-            <div class="card-head">
-              <div>
-                <h3>实验条件对比</h3>
-                <p>${validSamples.length} 个样品 · 圆点为样品 · 方块为均值 ± SD</p>
-              </div>
-              <div class="tools">
-                <button class="gbtn plain sm" type="button" data-exp="svg" data-target="#cmpChartCond" data-suffix="-条件对比">SVG</button>
-                <button class="gbtn plain sm" type="button" data-exp="png" data-target="#cmpChartCond" data-suffix="-条件对比">PNG</button>
-              </div>
-            </div>
-            <div class="chart" id="cmpChartCond"></div>
-          </article>
+        <section class="grid-2 cond-pair">
+          ${conditionCard('cmpChartCond', validSamples.length)}
 
           <article class="card">
             <div class="card-head">
@@ -1508,7 +1617,7 @@
 
         <p class="footnote mt">
           ${icon('info')}
-          <span>同一样品在同一口径下的重复测量先取均值，样品之间计算 SD。n = 1 时仅显示单值。相同测试条件与测量口径的结果可直接对比。</span>
+          <span>n 表示该条件下参与对比的样品数。悬停在圆点上可查看样品编号、测量值和批次。</span>
         </p>
 
         <div class="sec-head">
@@ -1573,7 +1682,7 @@
       });
 
       const condOpts = buildCondChartOpts(samples, state.compareMetric, activeConds, state.compareScan, d.batchById);
-      charts.render($('#cmpChartCond', container), 'cond', condOpts);
+      mountConditions($('#cmpChartCond', container), condOpts, `对比-${m.label}`);
 
       if (isParamAxis) {
         charts.render($('#cmpChartTrend', container), 'scatter', buildParamScatterOpts(samples, state.compareMetric, state.compareXAxis, activeConds, state.compareScan, d.batchById));
@@ -1581,9 +1690,8 @@
         charts.render($('#cmpChartTrend', container), 'trend', buildTrendChartOpts(batches, samples, state.compareMetric, activeConds, state.compareScan));
       }
 
-      const sumRows = computeCondSummary(samples, state.compareScan, activeConds);
       $('#cmpSummaryCard', container).innerHTML = renderSummaryTableHTML(sumRows, activeConds);
-      $('[data-action="export-cmp-csv"]', container).addEventListener('click', () => exportSummaryCSV(sumRows, '器件性能汇总.csv'));
+      bindSummaryExport($('[data-action="export-cmp-csv"]', container), sumRows, state.compareScan);
       bindChartExports(container, `对比-${m.label}`);
     } else if (state.compareTab === 'curves') {
       // Tab B: 原始曲线
@@ -2151,7 +2259,7 @@
                   <div class="lit-title">${esc(l.title)}${!l.verified ? '<span class="pending-tag">待核验</span>' : ''}</div>
                   <div class="lit-meta">
                     ${l.authors ? esc(l.authors) + ' · ' : ''}${esc(l.journal)}${l.date ? ' · ' + esc(l.date) : ''}
-                    ${l.doi ? ` · <a href="https://doi.org/${esc(l.doi)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(l.doi)}</a>` : ''}
+                    ${l.doi ? ` · <a href="https://doi.org/${esc(l.doi)}" target="_blank" rel="noopener">${esc(l.doi)}</a>` : ''}
                   </div>
                 </div>
                 <div class="lit-cells">
@@ -2185,8 +2293,8 @@
           rowMain.setAttribute('aria-expanded', String(nowOpen));
           if (nowOpen) state.litExpanded.add(id); else state.litExpanded.delete(id);
         };
-        rowMain.addEventListener('click', toggle);
-        rowMain.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+        rowMain.addEventListener('click', e => { if (!e.target.closest('a')) toggle(); });
+        rowMain.addEventListener('keydown', (e) => { if (e.target.closest('a')) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
       });
 
       $('[data-action="export-lit-csv"]', card).addEventListener('click', () => exportLitCSV(list));
@@ -2235,22 +2343,17 @@
       l.eg, l.voc, P.fmtSmart(l.eg - l.voc, 3), P.VOC_CLASS_LABEL[P.lossClass(l.eg, l.voc)],
       l.structure, l.stack, l.conditions, l.evidence, l.verified ? '已核验' : '待核验',
     ]);
-    P.download('光电器件文献对照表.csv', P.csv([header, ...rows]), 'text/csv;charset=utf-8');
-    ui.toast({ tone: 'success', title: '已导出文献对照表', message: `共 ${list.length} 篇文献` });
+    P.downloadCsv('光电器件文献对照表.csv', [header, ...rows]);
   }
 
   /* ---------- View 6: 数据导出 (#export) ---------- */
   function renderExport(root) {
     const d = P.db(state);
     const lit = filterLiterature();
-    const cmpM = P.metricDef(state.compareMetric, d.samples) || P.METRICS.voc;
-    const isJv = cmpM.method === 'jv';
-    const cmpBatches = state.compareBatch === 'all' ? d.batches : d.batches.filter((b) => b.id === state.compareBatch);
-    const cmpBatchIds = new Set(cmpBatches.map((b) => b.id));
-    const activeConds = activeCondsFor(d.samples, state.compareHiddenConds);
-    const cmpSamples = d.samples.filter((s) => cmpBatchIds.has(s.batch) && activeConds.includes(s.cond || '未分组'));
+    const { batches: cmpBatches, scopedSamples, activeConds, m: cmpM, isJv, samples: cmpSamples, validSamples, sumRows } = comparisonScope(d);
+    const batchLabel = state.compareBatch === 'all' ? '全部批次' : state.compareBatch;
     const isParamAxis = state.compareXAxis !== 'batch';
-    const xAxisDef = isParamAxis ? P.metricDef(state.compareXAxis, d.samples) : null;
+    const xAxisDef = isParamAxis ? P.metricDef(state.compareXAxis, scopedSamples) : null;
 
     root.innerHTML = `
       <div class="page-head">
@@ -2270,15 +2373,15 @@
           <span class="sq" style="background:linear-gradient(145deg,#7A77FF,#5856D6)">${icon('table')}</span>
           <h3>样品清单</h3>
           <p>批次、样品编号、实验条件、自定义制备参数与备注。</p>
-          <div class="exp-meta">${d.samples.length} 条样品记录</div>
-          <button class="gbtn plain sm" type="button" data-csv="samples">${icon('download', 'sm')}<span>下载 CSV</span></button>
+          <div class="exp-meta">当前分类全部批次 · ${d.samples.length} 条样品记录</div>
+          <button class="gbtn plain sm" type="button" data-csv="samples" ${d.samples.length ? '' : 'disabled title="暂无样品"'}>${icon('download', 'sm')}<span>下载 CSV</span></button>
         </article>
 
         <article class="card exp-card">
           <span class="sq" style="background:linear-gradient(145deg,#40C8E0,#007AFF)">${icon('pulse')}</span>
           <h3>表征参数</h3>
           <p>各类测量的数值、单位、测量口径、原始文件与图像数量。</p>
-          <div class="exp-meta">覆盖 ${P.METHODS.length} 类表征方法</div>
+          <div class="exp-meta">当前分类全部批次 · ${P.METHODS.length} 类表征方法</div>
           <button class="gbtn plain sm" type="button" data-csv="params">${icon('download', 'sm')}<span>下载 CSV</span></button>
         </article>
 
@@ -2286,16 +2389,16 @@
           <span class="sq" style="background:linear-gradient(145deg,#FFB340,#FF9500)">${icon('bolt')}</span>
           <h3>器件性能汇总</h3>
           <p>各条件的 Voc、Jsc、FF、PCE、n、均值与 SD。</p>
-          <div class="exp-meta">AM 1.5G · ${esc(state.compareScan)}扫描</div>
-          <button class="gbtn plain sm" type="button" data-csv="summary">${icon('download', 'sm')}<span>下载 CSV</span></button>
+          <div class="exp-meta">${esc(batchLabel)} · AM 1.5G · ${esc(state.compareScan)}扫描</div>
+          <button class="gbtn plain sm" type="button" data-csv="summary" ${sumRows.length ? '' : 'disabled title="当前范围没有 J–V 数据"'}>${icon('download', 'sm')}<span>下载 CSV</span></button>
         </article>
 
         <article class="card exp-card">
           <span class="sq" style="background:linear-gradient(145deg,#4CD964,#28A745)">${icon('compare')}</span>
           <h3>指标数据与统计</h3>
           <p>当前指标的样品值、组均值、SD 和筛选口径。</p>
-          <div class="exp-meta">${esc(P.metricFull(state.compareMetric, d.samples))}</div>
-          <button class="gbtn plain sm" type="button" data-csv="metric">${icon('download', 'sm')}<span>下载 CSV</span></button>
+          <div class="exp-meta">${esc(batchLabel)} · ${esc(P.metricFull(state.compareMetric, scopedSamples))} · ${validSamples.length} 条</div>
+          <button class="gbtn plain sm" type="button" data-csv="metric" ${validSamples.length ? '' : 'disabled title="当前指标无有效数据"'}>${icon('download', 'sm')}<span>下载 CSV</span></button>
         </article>
 
         <article class="card exp-card">
@@ -2303,7 +2406,7 @@
           <h3>文献对照表</h3>
           <p>沿用文献页筛选，包含 DOI、证据位置和电压亏损。</p>
           <div class="exp-meta">${lit.length} 篇筛选文献</div>
-          <button class="gbtn plain sm" type="button" data-csv="lit">${icon('download', 'sm')}<span>下载 CSV</span></button>
+          <button class="gbtn plain sm" type="button" data-csv="lit" ${lit.length ? '' : 'disabled title="暂无匹配文献"'}>${icon('download', 'sm')}<span>下载 CSV</span></button>
         </article>
 
         <article class="card exp-card">
@@ -2321,20 +2424,8 @@
         <div class="tools"><a class="link-btn" href="#compare">调整筛选 ${icon('chevR', 'xs')}</a></div>
       </div>
 
-      <section class="grid-2">
-        <article class="card">
-          <div class="card-head">
-            <div>
-              <h3>实验条件对比</h3>
-              <p>${cmpSamples.length} 个样品 · 圆点为样品 · 方块为均值 ± SD</p>
-            </div>
-            <div class="tools">
-              <button class="gbtn plain sm" type="button" data-exp="svg" data-target="#expChartCond" data-suffix="-条件对比">SVG</button>
-              <button class="gbtn plain sm" type="button" data-exp="png" data-target="#expChartCond" data-suffix="-条件对比">PNG</button>
-            </div>
-          </div>
-          <div class="chart" id="expChartCond"></div>
-        </article>
+      <section class="grid-2 cond-pair">
+        ${conditionCard('expChartCond', validSamples.length)}
 
         <article class="card">
           <div class="card-head">
@@ -2367,7 +2458,7 @@
       </section>
     `;
 
-    charts.render($('#expChartCond', root), 'cond', buildCondChartOpts(cmpSamples, state.compareMetric, activeConds, state.compareScan, d.batchById));
+    mountConditions($('#expChartCond', root), buildCondChartOpts(cmpSamples, state.compareMetric, activeConds, state.compareScan, d.batchById), `导出-${cmpM.label}`);
     if (isParamAxis) {
       charts.render($('#expChartTrend', root), 'scatter', buildParamScatterOpts(cmpSamples, state.compareMetric, state.compareXAxis, activeConds, state.compareScan, d.batchById));
     } else {
@@ -2403,8 +2494,7 @@
             });
             rows.push([s.batch, b ? (b.category || '未分类') : '', b ? b.date : '', s.id, s.cond || '', ...vals, s.eg != null ? s.eg : '', s.scan || '反向', s.note || '', srcTag]);
           });
-          P.download('样品清单.csv', P.csv(rows), 'text/csv;charset=utf-8');
-          ui.toast({ tone: 'success', title: '已下载样品清单', message: `${d.samples.length} 条记录` });
+          P.downloadCsv('样品清单.csv', rows);
         } else if (type === 'params') {
           const rows = [['批次', '样品编号', '实验条件', '表征方法', '日期', '测量口径', '参数', '数值', '单位', '原始数据文件', '图像数量', '数据来源']];
           d.samples.forEach((s) => {
@@ -2419,30 +2509,24 @@
               }
             });
           });
-          P.download('表征参数.csv', P.csv(rows), 'text/csv;charset=utf-8');
-          ui.toast({ tone: 'success', title: '已下载表征参数', message: `${rows.length - 1} 行记录` });
+          P.downloadCsv('表征参数.csv', rows);
         } else if (type === 'summary') {
-          exportSummaryCSV(computeCondSummary(d.samples, state.compareScan, activeConds), '器件性能汇总.csv');
+          exportSummaryCSV(sumRows, state.compareScan);
         } else if (type === 'metric') {
-          const rows = [['批次', '样品编号', '实验条件', '指标', '数值', '单位', '组均值', '组 SD', '测量口径', '数据来源']];
-          const condGroups = {};
-          cmpSamples.forEach((s) => {
-            if (isJv && (s.scan || '反向') !== state.compareScan) return;
+          const rows = [['批次', '样品编号', '实验条件', '指标', '数值', '单位', '组均值', '组 SD', '测量口径', '数据来源', '扫描方向']];
+          const condGroups = Object.create(null);
+          validSamples.forEach((s) => {
             const v = P.metricValue(s, state.compareMetric);
-            if (v == null) return;
             const c = s.cond || '未分组';
             (condGroups[c] = condGroups[c] || []).push(v);
           });
-          cmpSamples.forEach((s) => {
-            if (isJv && (s.scan || '反向') !== state.compareScan) return;
+          validSamples.forEach((s) => {
             const v = P.metricValue(s, state.compareMetric);
-            if (v == null) return;
             const c = s.cond || '未分组';
             const st = P.stats(condGroups[c] || []);
-            rows.push([s.batch, s.id, c, cmpM.label, v, cmpM.unit, P.fmt(st.mean, cmpM.dec + 1), st.sd != null ? P.fmt(st.sd, cmpM.dec + 1) : '', P.metricCaliber(state.compareMetric, d.samples), srcTag]);
+            rows.push([s.batch, s.id, c, cmpM.label, v, cmpM.unit, P.fmt(st.mean, cmpM.dec + 1), st.sd != null ? P.fmt(st.sd, cmpM.dec + 1) : '', P.metricCaliber(state.compareMetric, scopedSamples), srcTag, isJv ? state.compareScan : '']);
           });
-          P.download(`指标统计-${cmpM.label}.csv`, P.csv(rows), 'text/csv;charset=utf-8');
-          ui.toast({ tone: 'success', title: '已下载指标数据与统计', message: `${cmpM.label} (${rows.length - 1} 条)` });
+          P.downloadCsv(`指标统计-${cmpM.label}.csv`, rows);
         } else if (type === 'lit') {
           exportLitCSV(lit);
         }
@@ -2568,15 +2652,13 @@
         b.addEventListener('click', () => {
           const kind = b.dataset.msExp;
           charts.export(chartEl, `${sample.id}-${meth.name}`, kind);
-          ui.toast({ tone: 'success', title: `已导出 ${kind.toUpperCase()}` });
         });
       });
       const csvBtn = $('[data-ms-csv]', body);
       if (csvBtn) {
         csvBtn.addEventListener('click', () => {
           const rows = [[meth.axes.x, meth.axes.y], ...curvePts];
-          P.download(`${sample.id}-${meth.name}.csv`, P.csv(rows), 'text/csv;charset=utf-8');
-          ui.toast({ tone: 'success', title: '已导出 XY 数据' });
+          P.downloadCsv(`${sample.id}-${meth.name}.csv`, rows);
         });
       }
     }
@@ -2653,7 +2735,6 @@
       removeCurve: false,
       images: existingFiles.filter((f) => f && f.kind === 'image').map((f) => Object.assign({}, f)),
       rawFiles: existingFiles.filter((f) => f && f.kind !== 'image').map((f) => Object.assign({}, f)),
-      removedKeys: [],
     };
   }
 
@@ -2700,7 +2781,6 @@
         }
       });
       if (draft.existingCurve && draft.existingCurve.storageKey) {
-        draft.removedKeys.push(draft.existingCurve.storageKey);
         draft.existingCurve = null;
       }
       draft.removeCurve = false;
@@ -2950,8 +3030,6 @@
         $$('[data-del-raw]', card).forEach((b) => {
           b.addEventListener('click', () => {
             const idx = parseInt(b.dataset.delRaw, 10);
-            const rf = draft.rawFiles[idx];
-            if (rf && rf.storageKey) draft.removedKeys.push(rf.storageKey);
             draft.rawFiles.splice(idx, 1);
             renderInner();
           });
@@ -2973,7 +3051,6 @@
       if (delCurveBtn) {
         delCurveBtn.addEventListener('click', () => {
           if (draft.existingCurve && draft.existingCurve.storageKey) {
-            draft.removedKeys.push(draft.existingCurve.storageKey);
             draft.existingCurve = null;
           }
           draft.curveDraft = null;
@@ -3022,8 +3099,6 @@
           const idx = parseInt(b.dataset.delImg, 10);
           const im = draft.images[idx];
           if (im) {
-            if (im.storageKey) draft.removedKeys.push(im.storageKey);
-            if (im.previewKey) draft.removedKeys.push(im.previewKey);
             if (im.previewUrl && im.previewUrl.startsWith('blob:')) {
               try { URL.revokeObjectURL(im.previewUrl); } catch (_e) { /* ignore */ }
             }
@@ -3070,7 +3145,7 @@
     return card;
   }
 
-  async function commitMethodDrafts(draftMap, targetSample) {
+  async function commitMethodDrafts(draftMap, targetSample, media) {
     targetSample.m = targetSample.m || {};
     targetSample.curves = targetSample.curves || {};
     targetSample.files = targetSample.files || {};
@@ -3079,10 +3154,6 @@
     for (const [mid, draft] of draftMap.entries()) {
       const meth = P.methodById(mid);
       if (!meth) continue;
-
-      if (P.media && draft.removedKeys.length) {
-        await Promise.allSettled(draft.removedKeys.map((k) => P.media.deleteAsset(k)));
-      }
 
       // Metrics
       const keys = meth.id === 'jv' ? ['voc', 'jsc', 'ff', 'area'] : (meth.keys || []);
@@ -3104,7 +3175,7 @@
       if (draft.removeCurve && !draft.curveDraft) {
         delete targetSample.curves[mid];
       } else if (draft.curveDraft && P.media) {
-        const savedCurve = await P.media.saveCurvePoints(draft.curveDraft.pts, draft.curveDraft);
+        const savedCurve = await media.saveCurvePoints(draft.curveDraft.pts, draft.curveDraft);
         targetSample.curves[mid] = savedCurve;
       } else if (draft.existingCurve) {
         targetSample.curves[mid] = draft.existingCurve;
@@ -3114,10 +3185,8 @@
       const savedFiles = [];
       for (const im of draft.images) {
         if (im.file && P.media) {
-          const savedImg = await P.media.saveImageFile(im.file, im.caption);
-          if (im.previewUrl && im.previewUrl.startsWith('blob:')) {
-            try { URL.revokeObjectURL(im.previewUrl); } catch (_e) { /* ignore */ }
-          }
+          const savedImg = await media.saveImageFile(im.file, im.caption);
+          media.releasePreview(im.previewUrl);
           savedFiles.push(savedImg);
         } else if (im.storageKey) {
           savedFiles.push({
@@ -3135,7 +3204,7 @@
       }
       for (const rf of draft.rawFiles) {
         if (rf.file && P.media) {
-          savedFiles.push(await P.media.saveRawFile(rf.file, rf.caption));
+          savedFiles.push(await media.saveRawFile(rf.file, rf.caption));
         } else if (rf.storageKey) {
           savedFiles.push(rf);
         }
@@ -3356,13 +3425,10 @@
           return false;
         }
         const cond = $('#fCond', body).value.trim() || '未分组';
-        if (!P.store.user.batches.some((b) => b.id === batchId)) {
-          P.store.user.batches.unshift({
-            id: batchId,
-            date: today,
-            note: '个人实验批次',
-            category: state.category === 'all' || state.category === 'none' ? null : state.category,
-          });
+        if (P.store.user.samples.some(s => s !== editSample && s.batch === batchId && s.id === sid)) {
+          ui.toast({ tone: 'error', title: '该批次已有相同样品编号', message: '请更换编号，或从原样品的“编辑”入口修改。' });
+          $('#fId', body).focus();
+          return false;
         }
 
         const egRaw = $('#fEg', body).value.trim();
@@ -3371,12 +3437,16 @@
           .map((p) => ({ name: p.name.trim(), value: String(p.value || '').trim(), unit: String(p.unit || '').trim() }))
           .filter((p) => p.name && p.value !== '');
 
-        const sampleObj = isEdit ? Object.assign({}, editSample) : { m: {}, curves: {}, files: {}, methodMeta: {}, demo: false };
+        const sampleObj = isEdit ? structuredClone(editSample) : { m: {}, curves: {}, files: {}, methodMeta: {}, demo: false };
         sampleObj.id = sid;
         sampleObj.batch = batchId;
         sampleObj.cond = cond;
         sampleObj.eg = eg;
         sampleObj.params = cleanParams;
+        // Preserve unknown properties and migrate only fields displayed by the local adapter.
+        for (const { key, name } of P.legacyFields) {
+          if (editSample && !editSample.params?.some(p => p?.name === name)) delete sampleObj[key];
+        }
         sampleObj.note = $('#fNote', body).value.trim();
         sampleObj.demo = false;
 
@@ -3386,40 +3456,25 @@
           if (methodDrafts.has(mid)) activeDrafts.set(mid, methodDrafts.get(mid));
         }
         if (isEdit) {
-          for (const [mid, dr] of methodDrafts.entries()) {
-            if (!activeMethods.has(mid)) {
-              const meth = P.methodById(mid);
-              if (meth) (meth.tileKeys || meth.keys || []).forEach((k) => { if (sampleObj.m) delete sampleObj.m[k]; });
-              if (sampleObj.curves && sampleObj.curves[mid] && P.media) await P.media.deleteAsset(sampleObj.curves[mid].storageKey);
-              if (sampleObj.curves) delete sampleObj.curves[mid];
-              if (sampleObj.files && Array.isArray(sampleObj.files[mid]) && P.media) {
-                await Promise.allSettled(sampleObj.files[mid].map((f) => Promise.all([
-                  f.storageKey && P.media.deleteAsset(f.storageKey),
-                  f.previewKey && P.media.deleteAsset(f.previewKey),
-                ])));
-              }
-              if (sampleObj.files) delete sampleObj.files[mid];
-              if (sampleObj.methodMeta) delete sampleObj.methodMeta[mid];
-              if (dr.removedKeys.length && P.media) {
-                await Promise.allSettled(dr.removedKeys.map((k) => P.media.deleteAsset(k)));
-              }
-            }
+          for (const mid of methodDrafts.keys()) {
+            if (!activeMethods.has(mid)) P.removeMethod(sampleObj, P.methodById(mid));
           }
         }
 
-        await commitMethodDrafts(activeDrafts, sampleObj);
-
-        if (isEdit) {
-          const origIdx = P.store.user.samples.findIndex((s) => s.id === editSample.id && s.batch === editSample.batch);
-          if (origIdx >= 0) P.store.user.samples[origIdx] = sampleObj;
-          else P.store.user.samples.push(sampleObj);
-        } else {
-          const existingIdx = P.store.user.samples.findIndex((s) => s.id === sid && s.batch === batchId);
-          if (existingIdx >= 0) P.store.user.samples[existingIdx] = sampleObj;
-          else P.store.user.samples.push(sampleObj);
-        }
-
-        P.store.save();
+        if (!await P.store.change(async (user, edit, media) => {
+          if (!user.batches.some(b => b.id === batchId)) {
+            user.batches.unshift({
+              id: batchId, date: today, note: '个人实验批次',
+              category: state.category === 'all' || state.category === 'none' ? null : state.category,
+            });
+          }
+          await commitMethodDrafts(activeDrafts, sampleObj, media);
+          if (isEdit) {
+            const index = user.samples.indexOf(editSample);
+            if (index < 0) throw new Error('样品已变化，请重新打开。');
+            user.samples[index] = sampleObj;
+          } else user.samples.push(sampleObj);
+        })) return false;
         setDemoMode(false);
         state.selectedBatch = batchId;
         state.selectedSample = sid;
@@ -3472,8 +3527,7 @@
       body,
       doneLabel: '保存表征',
       onDone: async () => {
-        await commitMethodDrafts(drafts, sample);
-        P.store.save();
+        if (!await P.store.change((user, edit, media) => commitMethodDrafts(drafts, edit(sample), media))) return false;
         renderRoute();
         ui.toast({ tone: 'success', title: `已更新 ${sample.id} 表征数据`, message: P.methodById(selMethod).name });
       },
@@ -3493,7 +3547,6 @@
     const protocolImgs = isEdit && Array.isArray(editBatch.protocolImages)
       ? editBatch.protocolImages.map((f) => Object.assign({}, f))
       : [];
-    const removedKeys = [];
 
     const body = document.createElement('div');
     body.innerHTML = `
@@ -3562,8 +3615,7 @@
             });
             if (res.index === 1 && res.input) {
               if (!P.store.user.categories.includes(res.input)) {
-                P.store.user.categories.push(res.input);
-                P.store.save();
+                if (!await P.store.change(user => user.categories.push(res.input))) return;
               }
               selCat = res.input;
               renderCatPull();
@@ -3648,8 +3700,6 @@
             const idx = parseInt(btn.dataset.bpDel, 10);
             const im = arr[idx];
             if (im) {
-              if (im.storageKey) removedKeys.push(im.storageKey);
-              if (im.previewKey) removedKeys.push(im.previewKey);
               if (im.previewUrl && im.previewUrl.startsWith('blob:')) {
                 try { URL.revokeObjectURL(im.previewUrl); } catch (_e) { /* ignore */ }
               }
@@ -3720,14 +3770,12 @@
     };
     body.addEventListener('paste', onPaste);
 
-    async function persistImgArray(arr) {
+    async function persistImgArray(arr, media) {
       const out = [];
       for (const im of arr) {
         if (im.file && P.media) {
-          const saved = await P.media.saveImageFile(im.file, im.caption);
-          if (im.previewUrl && im.previewUrl.startsWith('blob:')) {
-            try { URL.revokeObjectURL(im.previewUrl); } catch (_e) { /* ignore */ }
-          }
+          const saved = await media.saveImageFile(im.file, im.caption);
+          media.releasePreview(im.previewUrl);
           out.push(saved);
         } else if (im.storageKey) {
           out.push({
@@ -3764,11 +3812,6 @@
           return false;
         }
 
-        if (P.media && removedKeys.length) {
-          await Promise.allSettled(removedKeys.map((k) => P.media.deleteAsset(k)));
-        }
-        const savedPurposeImgs = await persistImgArray(purposeImgs);
-        const savedProtoImgs = await persistImgArray(protocolImgs);
         const cat = (!selCat || selCat === '__none__') ? null : selCat;
 
         const nextBatch = {
@@ -3779,23 +3822,18 @@
           category: cat,
           purpose: $('#bPurpose', body).value.trim(),
           protocol: $('#bProtocol', body).value.trim(),
-          purposeImages: savedPurposeImgs,
-          protocolImages: savedProtoImgs,
         };
-
-        if (isEdit) {
-          const origId = editBatch.id;
-          const idx = P.store.user.batches.findIndex((b) => b.id === origId);
-          if (idx >= 0) P.store.user.batches[idx] = Object.assign({}, P.store.user.batches[idx], nextBatch);
-          else P.store.user.batches.unshift(nextBatch);
-          if (origId !== id) {
-            P.store.user.samples.forEach((s) => { if (s.batch === origId) s.batch = id; });
-          }
-        } else {
-          P.store.user.batches.unshift(nextBatch);
-        }
-
-        P.store.save();
+        if (!await P.store.change(async (user, edit, media) => {
+          nextBatch.purposeImages = await persistImgArray(purposeImgs, media);
+          nextBatch.protocolImages = await persistImgArray(protocolImgs, media);
+          if (isEdit) {
+            const origId = editBatch.id;
+            Object.assign(edit(editBatch), nextBatch);
+            if (origId !== id) {
+              for (const sample of user.samples) if (sample.batch === origId) edit(sample).batch = id;
+            }
+          } else user.batches.unshift(nextBatch);
+        })) return false;
         setDemoMode(false);
         if (state.category !== 'all') state.category = cat || 'none';
         state.selectedBatch = id;
@@ -3815,8 +3853,7 @@
     });
     if (res.index === 1 && res.input) {
       if (!P.store.user.categories.includes(res.input)) {
-        P.store.user.categories.push(res.input);
-        P.store.save();
+        if (!await P.store.change(user => user.categories.push(res.input))) return;
       }
       state.category = res.input;
       renderRoute();
@@ -3862,7 +3899,7 @@
     ui.sheet({
       title: '添加文献',
       body,
-      onDone: () => {
+      onDone: async () => {
         const title = $('#lTitle', body).value.trim();
         const eg = parseFloat($('#lEg', body).value);
         const voc = parseFloat($('#lVoc', body).value);
@@ -3870,7 +3907,7 @@
           ui.toast({ tone: 'error', title: '请填写题名、Eg 和 Voc' });
           return false;
         }
-        P.store.user.literature.unshift({
+        const item = {
           id: 'U' + Date.now().toString(36),
           title,
           authors: '',
@@ -3883,8 +3920,8 @@
           conditions: $('#lCond', body).value.trim(),
           evidence: $('#lEvid', body).value.trim(),
           verified: selVer === 'verified',
-        });
-        P.store.save();
+        };
+        if (!await P.store.change(user => user.literature.unshift(item))) return false;
         state.litTab = selVer;
         renderRoute();
         ui.toast({ tone: 'success', title: '已添加文献记录', message: `${eg} eV · ${voc} V` });
@@ -3940,35 +3977,36 @@
       onDone: async () => {
         const label = $('#aLabel', body).value.trim();
         if (!label) { ui.toast({ tone: 'error', title: '请输入原标识名' }); return false; }
-        const tmpSample = { m: {}, curves: {}, files: {}, methodMeta: {} };
-        const onlyActive = new Map([[selMethod, drafts.get(selMethod)]]);
-        await commitMethodDrafts(onlyActive, tmpSample);
-        const meth = P.methodById(selMethod);
-        P.store.user.archive.unshift({
-          id: 'AR' + Date.now().toString(36),
-          label,
-          source: $('#aSource', body).value.trim() || '手动导入',
-          date: new Date().toISOString().slice(0, 10),
-          methodId: selMethod,
-          methodName: meth.name,
-          cond: $('#aCond', body).value.trim(),
-          voc: tmpSample.m.voc != null ? tmpSample.m.voc : null,
-          jsc: tmpSample.m.jsc != null ? tmpSample.m.jsc : null,
-          ff: tmpSample.m.ff != null ? tmpSample.m.ff : null,
-          xrdPeak: tmpSample.m.xrdPeak != null ? tmpSample.m.xrdPeak : null,
-          xrdFwhm: tmpSample.m.xrdFwhm != null ? tmpSample.m.xrdFwhm : null,
-          giwaxsQ: tmpSample.m.giwaxsQ != null ? tmpSample.m.giwaxsQ : null,
-          giwaxsFwhm: tmpSample.m.giwaxsFwhm != null ? tmpSample.m.giwaxsFwhm : null,
-          giwaxsOopIp: tmpSample.m.giwaxsOopIp != null ? tmpSample.m.giwaxsOopIp : null,
-          giwaxsFh: tmpSample.m.giwaxsFh != null ? tmpSample.m.giwaxsFh : null,
-          grain: tmpSample.m.grain != null ? tmpSample.m.grain : null,
-          m: tmpSample.m,
-          curveMeta: tmpSample.curves[selMethod] || null,
-          files: tmpSample.files[selMethod] || [],
-          methodMeta: tmpSample.methodMeta[selMethod] || null,
-          note: $('#aNote', body).value.trim(),
-        });
-        P.store.save();
+        if (!await P.store.change(async (user, edit, media) => {
+          const tmpSample = { m: {}, curves: {}, files: {}, methodMeta: {} };
+          const onlyActive = new Map([[selMethod, drafts.get(selMethod)]]);
+          await commitMethodDrafts(onlyActive, tmpSample, media);
+          const meth = P.methodById(selMethod);
+          user.archive.unshift({
+            id: 'AR' + Date.now().toString(36),
+            label,
+            source: $('#aSource', body).value.trim() || '手动导入',
+            date: new Date().toISOString().slice(0, 10),
+            methodId: selMethod,
+            methodName: meth.name,
+            cond: $('#aCond', body).value.trim(),
+            voc: tmpSample.m.voc != null ? tmpSample.m.voc : null,
+            jsc: tmpSample.m.jsc != null ? tmpSample.m.jsc : null,
+            ff: tmpSample.m.ff != null ? tmpSample.m.ff : null,
+            xrdPeak: tmpSample.m.xrdPeak != null ? tmpSample.m.xrdPeak : null,
+            xrdFwhm: tmpSample.m.xrdFwhm != null ? tmpSample.m.xrdFwhm : null,
+            giwaxsQ: tmpSample.m.giwaxsQ != null ? tmpSample.m.giwaxsQ : null,
+            giwaxsFwhm: tmpSample.m.giwaxsFwhm != null ? tmpSample.m.giwaxsFwhm : null,
+            giwaxsOopIp: tmpSample.m.giwaxsOopIp != null ? tmpSample.m.giwaxsOopIp : null,
+            giwaxsFh: tmpSample.m.giwaxsFh != null ? tmpSample.m.giwaxsFh : null,
+            grain: tmpSample.m.grain != null ? tmpSample.m.grain : null,
+            m: tmpSample.m,
+            curveMeta: tmpSample.curves[selMethod] || null,
+            files: tmpSample.files[selMethod] || [],
+            methodMeta: tmpSample.methodMeta[selMethod] || null,
+            note: $('#aNote', body).value.trim(),
+          });
+        })) return false;
         renderRoute();
         ui.toast({ tone: 'success', title: '已导入待匹配数据', message: label });
       },
@@ -3993,44 +4031,51 @@
     ui.sheet({
       title: '匹配到实验样品',
       body,
-      onDone: () => {
+      onDone: async () => {
         const batchId = $('#mBatch', body).value.trim();
         const sid = $('#mSample', body).value.trim();
         if (!batchId || !sid) { ui.toast({ tone: 'error', title: '请填写批次和样品编号' }); return false; }
-        if (!P.store.user.batches.some((b) => b.id === batchId)) {
-          P.store.user.batches.unshift({ id: batchId, date: item.date || today, note: '由待匹配数据关联创建', category: null });
-        }
-        const mid = item.methodId || 'jv';
-        let target = P.store.user.samples.find((s) => s.id === sid && s.batch === batchId);
-        if (!target) {
-          target = {
-            id: sid, batch: batchId, cond: item.cond || '未分组',
-            params: [], eg: null,
-            scan: '反向', note: `关联自 ${item.source}${item.note ? ' · ' + item.note : ''}`,
-            m: {}, curves: {}, files: {}, methodMeta: {}, demo: false,
-          };
-          P.store.user.samples.push(target);
-        }
-        target.m = target.m || {};
-        target.curves = target.curves || {};
-        target.files = target.files || {};
-        target.methodMeta = target.methodMeta || {};
+        if (!await P.store.change((user, edit) => {
+          if (!user.batches.some((b) => b.id === batchId)) {
+            user.batches.unshift({ id: batchId, date: item.date || today, note: '由待匹配数据关联创建', category: null });
+          }
+          const mid = item.methodId || 'jv';
+          let target = user.samples.find((s) => s.id === sid && s.batch === batchId);
+          if (target) {
+            if (P.records(target).some(r => r.method.id === mid)) {
+              ui.toast({ tone: 'error', title: '该样品已有同类表征', message: '请更换编号或编辑原样品，待匹配资料已保留。' });
+              return false;
+            }
+            target = edit(target);
+          } else {
+            target = {
+              id: sid, batch: batchId, cond: item.cond || '未分组',
+              params: [], eg: null,
+              scan: '反向', note: `关联自 ${item.source}${item.note ? ' · ' + item.note : ''}`,
+              m: {}, curves: {}, files: {}, methodMeta: {}, demo: false,
+            };
+            user.samples.push(target);
+          }
+          target.m = target.m || {};
+          target.curves = target.curves || {};
+          target.files = target.files || {};
+          target.methodMeta = target.methodMeta || {};
 
-        if (item.m) Object.assign(target.m, item.m);
-        if (item.voc != null) target.m.voc = item.voc;
-        if (item.jsc != null) target.m.jsc = item.jsc;
-        if (item.ff != null) target.m.ff = item.ff;
-        if (target.m.voc != null && target.m.jsc != null && target.m.ff != null) {
-          target.m.pce = Math.round(target.m.voc * target.m.jsc * target.m.ff * 1000) / 100000;
-        }
-        if (item.curveMeta) target.curves[mid] = item.curveMeta;
-        if (Array.isArray(item.files) && item.files.length) {
-          target.files[mid] = (target.files[mid] || []).concat(item.files);
-        }
-        if (item.methodMeta) target.methodMeta[mid] = item.methodMeta;
+          if (item.m) Object.assign(target.m, item.m);
+          if (item.voc != null) target.m.voc = item.voc;
+          if (item.jsc != null) target.m.jsc = item.jsc;
+          if (item.ff != null) target.m.ff = item.ff;
+          if (target.m.voc != null && target.m.jsc != null && target.m.ff != null) {
+            target.m.pce = Math.round(target.m.voc * target.m.jsc * target.m.ff * 1000) / 100000;
+          }
+          if (item.curveMeta) target.curves[mid] = item.curveMeta;
+          if (Array.isArray(item.files) && item.files.length) {
+            target.files[mid] = (target.files[mid] || []).concat(item.files);
+          }
+          if (item.methodMeta) target.methodMeta[mid] = item.methodMeta;
 
-        P.store.user.archive = P.store.user.archive.filter((x) => x.id !== item.id);
-        P.store.save();
+          user.archive = user.archive.filter((x) => x.id !== item.id);
+        })) return false;
         setDemoMode(false);
         state.selectedBatch = batchId;
         state.selectedSample = sid;
@@ -4074,6 +4119,7 @@
     buildSidebar();
     buildMobileTabbar();
     bindGlobalTopbar();
+    P.maintenance.setup();
     applyTheme(false);
     if (P.media && P.media.hydrateCurves) {
       await P.media.hydrateCurves(P.store.user.samples);
@@ -4083,6 +4129,7 @@
       renderRoute(true);
     });
     renderRoute(true);
+    P.maintenance.ready();
   }
 
   init();

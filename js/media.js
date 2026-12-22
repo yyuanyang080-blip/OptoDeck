@@ -2,9 +2,12 @@
 (function (P) {
   'use strict';
 
-  const DB_NAME = 'optodeck-media-v1';
+  // Keep both installed profiles and existing browser storage in their original namespaces.
+  P.storagePrefix = window.optodeckDesktop?.isDesktop && location.hostname === 'pvsk-lab' ? 'pvsk-lab' : 'optodeck';
+  const DB_NAME = P.storagePrefix + '-media-v1';
   const STORE_NAME = 'assets';
   const isDesktopMedia = () => Boolean(window.optodeckDesktop && typeof window.optodeckDesktop.saveMedia === 'function');
+  const desktopMediaOrigin = () => window.location.origin;
 
   const urlCache = new Map();
   const curveCache = new Map();
@@ -73,9 +76,9 @@
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(record);
+      tx.objectStore(STORE_NAME).add(record);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = tx.onabort = () => reject(tx.error || new Error('附件写入失败'));
     });
   }
 
@@ -95,7 +98,7 @@
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).delete(key);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = tx.onabort = () => reject(tx.error || new Error('附件写入失败'));
     });
   }
 
@@ -402,11 +405,12 @@
     const saved = await saveBlob(file, ext);
     let previewKey = null;
     if (ext === 'tif' || ext === 'tiff' || mime === 'image/tiff') {
-      const ab = await file.arrayBuffer();
-      const pngBlob = await decodeTiffToPngBlob(ab);
-      if (pngBlob) {
-        const prev = await saveBlob(pngBlob, 'png');
-        previewKey = prev.storageKey;
+      try {
+        const pngBlob = await decodeTiffToPngBlob(await file.arrayBuffer());
+        if (pngBlob) previewKey = (await saveBlob(pngBlob, 'png')).storageKey;
+      } catch (error) {
+        await deleteAsset(saved.storageKey);
+        throw error;
       }
     }
     return {
@@ -443,7 +447,7 @@
     if (!storageKey) return '';
     if (urlCache.has(storageKey)) return urlCache.get(storageKey);
     if (isDesktopMedia()) {
-      const url = `app://optodeck/__media__/${storageKey}`;
+      const url = `${desktopMediaOrigin()}/__media__/${storageKey}`;
       urlCache.set(storageKey, url);
       return url;
     }
@@ -454,7 +458,7 @@
     if (!storageKey) return '';
     if (urlCache.has(storageKey)) return urlCache.get(storageKey);
     if (isDesktopMedia()) {
-      const url = `app://optodeck/__media__/${storageKey}`;
+      const url = `${desktopMediaOrigin()}/__media__/${storageKey}`;
       urlCache.set(storageKey, url);
       return url;
     }
@@ -577,47 +581,6 @@
     }
   }
 
-  async function deleteSampleAssets(sample) {
-    if (!sample) return;
-    const keys = [];
-    if (sample.curves) {
-      Object.values(sample.curves).forEach((c) => { if (c && c.storageKey) keys.push(c.storageKey); });
-    }
-    if (sample.files) {
-      Object.values(sample.files).forEach((arr) => {
-        if (!Array.isArray(arr)) return;
-        arr.forEach((f) => {
-          if (f && f.storageKey) keys.push(f.storageKey);
-          if (f && f.previewKey) keys.push(f.previewKey);
-        });
-      });
-    }
-    await Promise.allSettled(keys.map((k) => deleteAsset(k)));
-  }
-
-  async function deleteBatchAssets(batch) {
-    if (!batch) return;
-    const keys = [];
-    const collect = (arr) => {
-      if (!Array.isArray(arr)) return;
-      arr.forEach((f) => {
-        if (f && f.storageKey) keys.push(f.storageKey);
-        if (f && f.previewKey) keys.push(f.previewKey);
-      });
-    };
-    collect(batch.purposeImages);
-    collect(batch.protocolImages);
-    if (batch.results) {
-      collect(batch.results.images);
-      if (batch.results.analyses && typeof batch.results.analyses === 'object') {
-        Object.values(batch.results.analyses).forEach((an) => {
-          if (an) collect(an.images);
-        });
-      }
-    }
-    await Promise.allSettled(keys.map((k) => deleteAsset(k)));
-  }
-
   P.media = {
     uid,
     isDesktopMedia,
@@ -635,8 +598,6 @@
     downloadAsset,
     openExternal,
     deleteAsset,
-    deleteSampleAssets,
-    deleteBatchAssets,
     decodeTiffToPngBlob,
     decodeTiffToMatrix,
   };

@@ -290,12 +290,20 @@
       });
     });
 
+    const order = batch.results?.imageOrder?.[methId];
+    if (Array.isArray(order)) {
+      const rank = new Map(order.map((id, i) => [id, i]));
+      const position = item => rank.get(imageId(item)) ?? order.length;
+      images.sort((a, b) => position(a) - position(b));
+    }
     return { meth, images, curves, sampleRows };
   }
 
   function getActiveBatchMethods(batch, batchSamples) {
     const res = readResults(batch);
     const present = new Set();
+    // Removing the last photo should leave a tab where a replacement can be added.
+    Object.keys(batch.results?.imageOrder || {}).forEach(mid => present.add(mid));
 
     (batchSamples || []).forEach((s) => {
       P.records(s, batch).forEach((r) => present.add(r.method.id));
@@ -613,6 +621,14 @@
         });
         lines.push('');
       }
+      if (data.images.length) {
+        lines.push('#### 对比图顺序', '');
+        data.images.forEach(({ sample, img }, i) => {
+          const label = [sample.id, img.caption || img.name].join(' · ').replace(/[\r\n]+/g, ' ');
+          lines.push((i + 1) + '. ' + label);
+        });
+        lines.push('');
+      }
       if (an.conclusion && an.conclusion.trim()) {
         lines.push(`> **核心结论**：${an.conclusion.trim()}`, '');
       }
@@ -625,7 +641,6 @@
 
     const fname = `${batch.id}-实验结果分析报告.md`;
     P.download(fname, lines.join('\n'), 'text/markdown;charset=utf-8');
-    P.ui.toast({ tone: 'success', title: '已导出实验分析报告', message: fname });
   }
 
   /* ---------- Image upload / persistence helpers for inline editor ---------- */
@@ -661,15 +676,13 @@
     onUpdated();
   }
 
-  async function persistImageDrafts(arr) {
+  async function persistImageDrafts(arr, media) {
     const today = new Date().toISOString().slice(0, 10);
     const out = [];
     for (const im of arr) {
       if (im.file && P.media) {
-        const saved = await P.media.saveImageFile(im.file, im.caption);
-        if (im.previewUrl && im.previewUrl.startsWith('blob:')) {
-          try { URL.revokeObjectURL(im.previewUrl); } catch (_e) { /* ignore */ }
-        }
+        const saved = await media.saveImageFile(im.file, im.caption);
+        media.releasePreview(im.previewUrl);
         out.push(saved);
       } else if (im.storageKey) {
         out.push({
@@ -686,33 +699,6 @@
       }
     }
     return out;
-  }
-
-  /** Remove all recorded metrics, curves, files, and metadata for one method on a sample. */
-  async function removeMethodFromSample(sample, meth) {
-    if (!sample || !meth) return;
-    const methId = meth.id;
-    if (sample.m) {
-      Array.from(new Set([...(meth.keys || []), ...(meth.tileKeys || [])])).forEach((k) => {
-        delete sample.m[k];
-      });
-    }
-    if (sample.curves && sample.curves[methId]) {
-      if (P.media && sample.curves[methId].storageKey) {
-        await P.media.deleteAsset(sample.curves[methId].storageKey);
-      }
-      delete sample.curves[methId];
-    }
-    if (sample.files && Array.isArray(sample.files[methId])) {
-      if (P.media) {
-        await Promise.allSettled(sample.files[methId].map((f) => Promise.all([
-          f && f.storageKey && P.media.deleteAsset(f.storageKey),
-          f && f.previewKey && P.media.deleteAsset(f.previewKey),
-        ])));
-      }
-      delete sample.files[methId];
-    }
-    if (sample.methodMeta) delete sample.methodMeta[methId];
   }
 
   /** Confirm and delete a characterization tab (sample data, batch analysis, and extra tab state) for a batch. */
@@ -765,21 +751,12 @@
       });
       if (!ans || ans.index !== 1) return false;
 
-      if (!isDemo) {
-        for (const s of affectedSamples) {
-          await removeMethodFromSample(s, meth);
-        }
-        if (batch.results && batch.results.analyses && batch.results.analyses[methId]) {
-          const anObj = batch.results.analyses[methId];
-          if (P.media && anObj && Array.isArray(anObj.images) && anObj.images.length) {
-            await Promise.allSettled(anObj.images.map((im) => Promise.all([
-              im && im.storageKey && P.media.deleteAsset(im.storageKey),
-              im && im.previewKey && P.media.deleteAsset(im.previewKey),
-            ])));
-          }
-          delete batch.results.analyses[methId];
-        }
-      }
+      if (!isDemo && !await P.store.change((user, edit) => {
+        const result = edit(batch).results;
+        if (result?.imageOrder) delete result.imageOrder[methId];
+        for (const sample of affectedSamples) P.removeMethod(edit(sample), meth);
+        if (result?.analyses) delete result.analyses[methId];
+      })) return false;
 
       const extra = uiState.extraMethodsByBatch.get(batch.id);
       if (extra) extra.delete(methId);
@@ -793,8 +770,6 @@
       } else if (uiState.editingKey === methId) {
         uiState.editingKey = null;
       }
-
-      if (!isDemo) P.store.save();
 
       if (opts && typeof opts.onDataChanged === 'function') {
         opts.onDataChanged(methId);
@@ -1077,7 +1052,6 @@
     // Inline editor for Summary tab
     let draftStatus = res.status || 'pending';
     const draftImgs = (res.images || []).map((f) => Object.assign({}, f));
-    const removedKeys = [];
 
     panel.innerHTML = `
       <div class="br-editor" id="brSumEditor">
@@ -1136,7 +1110,7 @@
     });
 
     const editorEl = $('#brSumEditor', panel);
-    bindEditorImageDropzone(editorEl, '#brSumDz', '#brSumInp', '#brSumImgGrid', draftImgs, removedKeys, `${batch.id} · 综合结果`);
+    bindEditorImageDropzone(editorEl, '#brSumDz', '#brSumInp', '#brSumImgGrid', draftImgs, `${batch.id} · 综合结果`);
 
     $('[data-br-cancel]', panel).addEventListener('click', () => {
       uiState.editingKey = null;
@@ -1144,16 +1118,14 @@
     });
 
     $('[data-br-save]', panel).addEventListener('click', async () => {
-      if (P.media && removedKeys.length) {
-        await Promise.allSettled(removedKeys.map((k) => P.media.deleteAsset(k)));
-      }
-      const savedImgs = await persistImageDrafts(draftImgs);
-      const target = ensureBatchResults(batch);
-      target.status = draftStatus;
-      target.summary = $('#brSumText', panel).value.trim();
-      target.nextStep = $('#brNextText', panel).value.trim();
-      target.images = savedImgs;
-      P.store.save();
+      if (!await P.store.change(async (user, edit, media) => {
+        const savedImgs = await persistImageDrafts(draftImgs, media);
+        const target = ensureBatchResults(edit(batch));
+        target.status = draftStatus;
+        target.summary = $('#brSumText', panel).value.trim();
+        target.nextStep = $('#brNextText', panel).value.trim();
+        target.images = savedImgs;
+      })) return;
       uiState.editingKey = null;
       renderBatchResultsSection(slot, batch, batchSamples, opts);
       ui.toast({ tone: 'success', title: '已保存实验结论', message: `批次 ${batch.id}` });
@@ -1169,6 +1141,147 @@
   }
 
   /* ---------- Tab 2..N: Specific Characterization Analysis (SEM / XRD / J–V / PL / ...) ---------- */
+  function imageId({ sample, img }) {
+    return JSON.stringify([sample.id, img.id || img.storageKey || img.previewKey || img.name]);
+  }
+
+  function bindGallery(panel, slot, batch, samples, mid, data, opts) {
+    const { $, $$, esc, ui, icon } = P;
+    const { images, meth } = data;
+    const cards = $$('[data-br-lb]', panel);
+    const gallery = $('.br-gallery', panel);
+    let dragging = null;
+
+    function applyGallery(edit, next, sample, files) {
+      if (!panel.isConnected) throw new Error('当前批次已切换，请重新操作');
+      const result = ensureBatchResults(edit(batch));
+      result.imageOrder = { ...result.imageOrder, [mid]: next.map(imageId) };
+      if (sample) edit(sample).files = { ...sample.files, [mid]: files };
+    }
+
+    function refresh(index, filesChanged) {
+      // Keep the live editor, including pending attachments and their listeners.
+      const editor = $('#brMethEditor', panel);
+      const top = gallery.getBoundingClientRect().top;
+      let target = slot;
+      if (filesChanged && opts.onDataChanged) {
+        opts.onDataChanged();
+        target = $('#batchResultsSlot') || slot;
+      } else {
+        renderBatchResultsSection(slot, batch, samples, opts);
+      }
+      if (editor) $('#brMethEditor', target).replaceWith(editor);
+      const updated = $('.br-gallery', target);
+      if (!updated) return;
+      window.scrollBy(0, updated.getBoundingClientRect().top - top);
+      const card = $('[data-br-lb="' + index + '"]', updated);
+      if (card) {
+        $('.br-img-thumb', card).focus({ preventScroll: true });
+        card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    }
+
+    async function move(from, to) {
+      if (from === to || to < 0 || to >= images.length) return;
+      const next = images.slice();
+      next.splice(to, 0, next.splice(from, 1)[0]);
+      if (await P.store.change((user, edit) => applyGallery(edit, next))) refresh(to, false);
+    }
+
+    cards.forEach((card, i) => {
+      $$('[data-move]', card).forEach(btn => {
+        btn.onclick = () => move(i, i + Number(btn.dataset.move));
+      });
+      card.ondragstart = e => {
+        dragging = i;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(i + 1));
+        card.classList.add('is-dragging');
+      };
+      card.ondragover = e => {
+        if (dragging === null) return;
+        e.preventDefault();
+        if (i !== dragging) card.classList.add('is-target');
+      };
+      card.ondragleave = e => {
+        if (!card.contains(e.relatedTarget)) card.classList.remove('is-target');
+      };
+      card.ondragend = () => {
+        dragging = null;
+        cards.forEach(c => c.classList.remove('is-target', 'is-dragging'));
+      };
+      card.ondrop = e => {
+        if (dragging === null) return;
+        e.preventDefault();
+        move(dragging, i);
+      };
+      $('[data-remove-img]', card).onclick = async () => {
+        const { sample, img } = images[i];
+        const answer = await ui.alert({
+          title: '删除这张图片？',
+          message: `将从样品 ${sample.id} 的 ${meth.name} 记录和并排对比中删除「${img.caption || img.name}」。保留其他图片、曲线、参数和分析笔记。此操作无法撤销。`,
+          actions: [{ label: '取消' }, { label: '删除图片', destructive: true, primary: true }],
+        });
+        if (answer?.index !== 1 || !panel.isConnected) return;
+        const files = sample.files[mid].slice();
+        const at = files.indexOf(img);
+        if (at < 0) return;
+        files.splice(at, 1);
+        const next = images.filter((_, idx) => idx !== i);
+        if (!await P.store.change((user, edit) => applyGallery(edit, next, sample, files))) return;
+        refresh(Math.min(i, next.length - 1), true);
+        ui.toast({ tone: 'success', title: '已删除图片', message: sample.id + ' · ' + meth.name });
+      };
+    });
+
+    $('[data-br-add-img]', panel).onclick = () => {
+      const drafts = [];
+      const sheet = ui.sheet({
+        title: meth.name + ' · 添加图片',
+        body: `<div class="br-field">
+          <label for="brImgSample">所属样品</label>
+          <select class="br-text-input" id="brImgSample">
+            ${samples.length > 1 ? '<option value="">请选择样品</option>' : ''}
+            ${samples.map((s, i) => `<option value="${i}">${esc(s.id)} · ${esc(s.cond || '未分组')}</option>`).join('')}
+          </select>
+          <div class="dropzone compact" id="brImgDrop">
+            <input id="brImgFiles" type="file" multiple hidden accept="image/*,.tif,.tiff">
+            ${icon('image')}<div><b>选择或拖入图片</b><small>可多选，也可按 Ctrl+V 粘贴。确认后追加到对比图末尾。</small></div>
+          </div>
+          <div class="img-grid" id="brImgDrafts"></div>
+        </div>`,
+        foot: '<button type="button" class="gbtn tinted" data-commit-images>添加图片</button>',
+        onClose: () => drafts.forEach(im => { if (im.previewUrl) URL.revokeObjectURL(im.previewUrl); }),
+      });
+      const add = $('[data-commit-images]', sheet.node);
+      bindEditorImageDropzone(sheet.body, '#brImgDrop', '#brImgFiles', '#brImgDrafts', drafts, meth.name, add);
+      add.onclick = async () => {
+        const sample = samples[$('#brImgSample', sheet.body).value];
+        if (!sample || !drafts.length) {
+          ui.toast({ tone: 'error', title: !sample ? '请先选择所属样品' : '请先选择图片' });
+          return;
+        }
+        add.disabled = true;
+        sheet.body.inert = true;
+        const saved = [];
+        try {
+          if (!await P.store.change(async (user, edit, media) => {
+            for (const draft of drafts) saved.push(await media.saveImageFile(draft.file, draft.caption));
+            if (sheet.node.classList.contains('closing')) return false;
+            const next = images.concat(saved.map(img => ({ sample, img })));
+            applyGallery(edit, next, sample, [...(sample.files?.[mid] || []), ...saved]);
+          })) return;
+        } finally {
+          add.disabled = false;
+          sheet.body.inert = false;
+        }
+        sheet.close();
+        refresh(images.length, true);
+        ui.toast({ tone: 'success', title: '已添加 ' + saved.length + ' 张图片', message: sample.id + ' · ' + meth.name });
+      };
+    };
+  }
+
   function renderMethodTab(panel, slot, batch, batchSamples, methId, data, condBadge, opts) {
     const { esc, $, $$, icon, ui, charts } = P;
     const meth = data.meth;
@@ -1194,12 +1307,16 @@
 
     // Side-by-side image strip HTML (works for SEM, AFM, AND uploaded XRD/PL/JV images!)
     const cols = Math.min(4, Math.max(2, uiState.imgCols || (data.images.length === 2 ? 2 : 3)));
-    const imgStripHTML = hasImages ? `
-      <div class="br-evidence-block">
+    const canManage = !isDemo && batchSamples.length > 0;
+    const imgStripHTML = hasImages || canManage ? `
+      <div class="br-evidence-block br-gallery">
         <div class="br-subhead">
           <span>${esc(meth.name)} 图像并排对比 (${data.images.length} 张)</span>
-          <div class="br-col-switch" role="group" aria-label="每行列数">
+          <div class="br-gallery-tools">
+          ${canManage ? `<button type="button" class="gbtn tinted sm" data-br-add-img>${icon('plus', 'sm')}添加图片</button>` : ''}
+          <div class="br-col-switch" role="group" aria-label="每行列数" ${hasImages ? '' : 'style="display:none"'}>
             ${[2, 3, 4].map((n) => `<button type="button" class="br-col-btn ${cols === n ? 'on' : ''}" data-img-cols="${n}">${n}列</button>`).join('')}
+          </div>
           </div>
         </div>
         <div class="br-img-strip cols-${cols}">
@@ -1210,18 +1327,24 @@
               const def = P.METRICS[k];
               return `${def.label} ${P.fmtSmart(P.metricValue(s, k), 3)}${def.unit ? ' ' + def.unit : ''}`;
             }).join(' · ');
-            return `<div class="br-img-card" data-br-lb="${idx}">
+            return `<div class="br-img-card" data-br-lb="${idx}" draggable="${canManage && data.images.length > 1}">
               <div class="br-img-card-head">
                 <b>${esc(s.id)}</b>
                 ${condBadge(s.cond)}
               </div>
               <div class="br-img-thumb" role="button" tabindex="0" title="点击放大对比">
-                <img data-media-key="${esc(key)}" data-media-mime="${esc(item.img.mime || '')}" alt="${esc(item.img.caption || item.img.name)}">
+                <img draggable="false" data-media-key="${esc(key)}" data-media-mime="${esc(item.img.mime || '')}" alt="${esc(item.img.caption || item.img.name)}">
               </div>
               <div class="br-img-cap">
                 <span>${esc(item.img.caption || item.img.name)}</span>
                 ${kvs ? `<small>${esc(kvs)}</small>` : ''}
               </div>
+              ${canManage ? `<div class="br-img-actions">
+                <span title="拖动图片调整顺序">${idx + 1}</span>
+                <button type="button" data-move="-1" aria-label="前移第 ${idx + 1} 张图片" title="前移" ${idx ? '' : 'disabled'}>${icon('chevL','sm')}</button>
+                <button type="button" data-move="1" aria-label="后移第 ${idx + 1} 张图片" title="后移" ${idx + 1 === data.images.length ? 'disabled' : ''}>${icon('chevR','sm')}</button>
+                <button type="button" data-remove-img aria-label="删除第 ${idx + 1} 张图片" title="删除图片">${icon('trash','sm')}</button>
+              </div>` : ''}
             </div>`;
           }).join('')}
         </div>
@@ -1369,10 +1492,12 @@
     if (P.media) P.media.hydrateImages(panel);
 
     // Bind image comparison controls & lightbox
+    if (canManage) bindGallery(panel, slot, batch, batchSamples, methId, data, opts);
     $$('[data-img-cols]', panel).forEach((btn) => {
       btn.addEventListener('click', () => {
         uiState.imgCols = parseInt(btn.dataset.imgCols, 10) || 3;
-        renderBatchResultsSection(slot, batch, batchSamples, opts);
+        $('.br-img-strip', panel).className = 'br-img-strip cols-' + uiState.imgCols;
+        $$('[data-img-cols]', panel).forEach(b => b.classList.toggle('on', b === btn));
       });
     });
     if (hasImages) {
@@ -1477,8 +1602,7 @@
       $$('[data-br-exp]', panel).forEach((btn) => {
         btn.addEventListener('click', () => {
           const kind = btn.dataset.brExp;
-          const ok = charts.export(chartEl, `${batch.id}-${meth.name}-对比`, kind);
-          if (ok) ui.toast({ tone: 'success', title: `已导出 ${kind.toUpperCase()}`, message: `${batch.id}-${meth.name}-对比.${kind}` });
+          charts.export(chartEl, `${batch.id}-${meth.name}-对比`, kind);
         });
       });
     }
@@ -1510,11 +1634,10 @@
       });
     } else {
       const draftImgs = anImgs.map((f) => Object.assign({}, f));
-      const removedKeys = [];
       const editorEl = $('#brMethEditor', panel);
       const textEl = $('#brMethText', panel);
 
-      bindEditorImageDropzone(editorEl, '#brMethDz', '#brMethInp', '#brMethImgGrid', draftImgs, removedKeys, `${batch.id} · ${meth.name} 分析`);
+      bindEditorImageDropzone(editorEl, '#brMethDz', '#brMethInp', '#brMethImgGrid', draftImgs, `${batch.id} · ${meth.name} 分析`);
 
       $$('[data-tpl-idx]', panel).forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1540,30 +1663,28 @@
 
       $('[data-br-cancel]', panel).addEventListener('click', () => {
         uiState.editingKey = null;
-        renderBatchResultsSection(slot, batch, batchSamples, opts);
+        renderBatchResultsSection(editorEl.closest('#batchResultsSlot') || slot, batch, batchSamples, opts);
       });
 
       $('[data-br-save]', panel).addEventListener('click', async () => {
-        if (P.media && removedKeys.length) {
-          await Promise.allSettled(removedKeys.map((k) => P.media.deleteAsset(k)));
-        }
-        const savedImgs = await persistImageDrafts(draftImgs);
-        const target = ensureBatchResults(batch);
-        const conc = $('#brMethConc', panel).value.trim();
-        const txt = textEl.value.trim();
-        if (!conc && !txt && !savedImgs.length) {
-          delete target.analyses[methId];
-        } else {
-          target.analyses[methId] = {
-            conclusion: conc,
-            text: txt,
-            images: savedImgs,
-            updatedAt: new Date().toISOString().slice(0, 10),
-          };
-        }
-        P.store.save();
+        if (!await P.store.change(async (user, edit, media) => {
+          const savedImgs = await persistImageDrafts(draftImgs, media);
+          const target = ensureBatchResults(edit(batch));
+          const conc = $('#brMethConc', editorEl).value.trim();
+          const txt = textEl.value.trim();
+          if (!conc && !txt && !savedImgs.length) {
+            delete target.analyses[methId];
+          } else {
+            target.analyses[methId] = {
+              conclusion: conc,
+              text: txt,
+              images: savedImgs,
+              updatedAt: new Date().toISOString().slice(0, 10),
+            };
+          }
+        })) return;
         uiState.editingKey = null;
-        renderBatchResultsSection(slot, batch, batchSamples, opts);
+        renderBatchResultsSection(editorEl.closest('#batchResultsSlot') || slot, batch, batchSamples, opts);
         ui.toast({ tone: 'success', title: `已保存 ${meth.name} 分析`, message: `批次 ${batch.id}` });
       });
     }
@@ -1774,7 +1895,7 @@
   }
 
   /* ---------- Reusable inline dropzone + paste binder ---------- */
-  function bindEditorImageDropzone(editorEl, dzSel, inpSel, gridSel, arr, removedKeys, metaLabel) {
+  function bindEditorImageDropzone(editorEl, dzSel, inpSel, gridSel, arr, metaLabel, submit) {
     const { esc, $, $$, icon, ui } = P;
     const dz = $(dzSel, editorEl);
     const inp = $(inpSel, editorEl);
@@ -1816,8 +1937,6 @@
           const idx = parseInt(btn.dataset.edDel, 10);
           const im = arr[idx];
           if (im) {
-            if (im.storageKey) removedKeys.push(im.storageKey);
-            if (im.previewKey) removedKeys.push(im.previewKey);
             if (im.previewUrl && im.previewUrl.startsWith('blob:')) {
               try { URL.revokeObjectURL(im.previewUrl); } catch (_e) { /* ignore */ }
             }
@@ -1843,9 +1962,21 @@
       });
     }
 
-    dz.addEventListener('click', () => inp.click());
+    async function importFiles(files) {
+      if (submit?.disabled) return;
+      if (submit) submit.disabled = true;
+      try {
+        await addImageFilesToDraft(arr, files, renderGrid);
+      } catch (err) {
+        renderGrid();
+        ui.toast({ tone: 'error', title: '读取图片失败', message: err.message });
+      } finally {
+        if (submit) submit.disabled = false;
+      }
+    }
+    dz.addEventListener('click', e => { if (e.target !== inp) inp.click(); });
     inp.addEventListener('change', async () => {
-      if (inp.files && inp.files.length) await addImageFilesToDraft(arr, inp.files, renderGrid);
+      if (inp.files && inp.files.length) await importFiles(inp.files);
       inp.value = '';
     });
     dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
@@ -1854,7 +1985,7 @@
       e.preventDefault();
       dz.classList.remove('dragover');
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-        await addImageFilesToDraft(arr, e.dataTransfer.files, renderGrid);
+        await importFiles(e.dataTransfer.files);
       }
     });
     editorEl.addEventListener('paste', async (e) => {
@@ -1868,7 +1999,7 @@
       }
       if (!imgFiles.length) return;
       e.preventDefault();
-      await addImageFilesToDraft(arr, imgFiles, renderGrid);
+      await importFiles(imgFiles);
       ui.toast({ tone: 'success', title: '已从剪贴板粘贴图片', message: `已加入「${metaLabel}」` });
     });
 

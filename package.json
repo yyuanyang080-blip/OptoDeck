@@ -1,13 +1,17 @@
 {
   "name": "optodeck",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "description": "OptoDeck — Open-Source Optoelectronic & Thin-Film Characterization Workbench (J-V, PL/EL Defect Mapping, XRD, GIWAXS, TRPL)",
   "main": "electron/main.js",
   "author": "OptoDeck Contributors",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win portable dir"
+    "test": "npm run build:web && electron scripts/smoke.cjs && electron scripts/exports.cjs && node scripts/records.cjs && node scripts/maintenance.cjs && node scripts/updates.cjs",
+    "build:web": "node scripts/web.cjs",
+    "dist": "npm run build:web && node scripts/build.cjs && node scripts/verify.cjs",
+    "sync": "npm run dist && npm run test:built && pwsh.exe -NoProfile -File scripts/install.ps1",
+    "test:built": "electron scripts/smoke.cjs --built && electron scripts/exports.cjs --built && node scripts/records.cjs --built && node scripts/maintenance.cjs --built && node scripts/updates.cjs --built"
   },
   "build": {
     "appId": "io.optodeck.workbench",
@@ -17,10 +21,24 @@
     },
     "files": [
       "index.html",
-      "assets/**/*",
-      "css/**/*",
-      "js/**/*",
-      "electron/**/*",
+      "assets/hero.jpg",
+      "assets/icon.ico",
+      "assets/icon.png",
+      "css/styles.css",
+      "js/media.js",
+      "js/parsers.js",
+      "js/data.js",
+      "js/charts.js",
+      "js/ui.js",
+      "js/results.js",
+      "js/mapping.js",
+      "js/maintenance.js",
+      "js/app.js",
+      "electron/main.js",
+      "electron/backups.js",
+      "electron/updates.js",
+      "electron/profile.js",
+      "electron/preload.js",
       "package.json"
     ],
     "win": {
@@ -42,10 +60,33 @@
     },
     "portable": {
       "artifactName": "OptoDeck-Portable-${version}.exe"
-    }
+    },
+    "extraResources": [
+      {
+        "from": "build-logs/OptoDeck.Update.exe",
+        "to": "OptoDeck.Update.exe"
+      }
+    ],
+    "extraFiles": [
+      {
+        "from": "LICENSE",
+        "to": "LICENSE.OptoDeck.txt"
+      }
+    ]
   },
   "devDependencies": {
-    "electron": "^45.5.0",
-    "electron-builder": "^26.18.0"
+    "@electron/asar": "4.3.4",
+    "@electron/get": "5.1.0",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "minimatch@>=7 <11.0.8": "11.0.21",
+    "semver@>=7 <7.8.6": "7.8.6",
+    "tar@^7": "8.1.12",
+    "plist@^3": "5.0.1"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   }
 }
